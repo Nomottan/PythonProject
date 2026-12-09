@@ -16,6 +16,7 @@ from ui.windows.dict_models_windows.address_dialog import AddressDialog
 from ui.factories.factories import (
     LabelFactory, InputWidgetFactory, LayoutFactory, ButtonFactory,
 )
+from utils.parsers import DateParser
 from services.sellers_brands_service import SellersBrandsService
 from ui.windows.dict_models_windows.counterparties_window import (
     CounterpartiesWindow,
@@ -386,8 +387,9 @@ class RequisitesDialog(BaseEditDialog):
 
     Назначение:
         Поля: телефон, почта, ЭДО ID, ОГРН, адрес.
-        КПП и Директор — только если seller.company начинается
-        на «ООО». Кнопка «Готово» закрывает диалог, closeEvent
+        КПП, Директор и GLN — только для ООО.
+        Дата ОГРН — только для ИП.
+        Кнопка «Готово» закрывает диалог, closeEvent
         вызывает _save_and_close.
 
     Роль в программе:
@@ -407,7 +409,7 @@ class RequisitesDialog(BaseEditDialog):
         self.seller = seller
         # ООО — показываем КПП и Директора, иначе — скрываем.
         self._is_ooo = seller.company.strip().upper().startswith("ООО")
-        _height = 280 if self._is_ooo else 220
+        _height = 340 if self._is_ooo else 250
         parent_bg = WindowStyle.resolve_parent_bg(parent, (40, 30, 50))
         self.bg_color = ColorCalculator.derive(
             parent_bg,
@@ -446,6 +448,7 @@ class RequisitesDialog(BaseEditDialog):
         self.ogrn_edit = InputWidgetFactory.create_default_line_edit(
             self, text=self.seller.ogrn,
         )
+        self.ogrn_date_edit = None
 
         rows = [
             (
@@ -481,12 +484,17 @@ class RequisitesDialog(BaseEditDialog):
         # КПП и Директор — только для ООО.
         self.kpp_edit = None
         self.director_edit = None
+        self.gln_edit = None
         if self._is_ooo:
             self.kpp_edit = InputWidgetFactory.create_default_line_edit(
                 self, text=self.seller.kpp,
             )
             self.director_edit = InputWidgetFactory.create_default_line_edit(
                 self, text=self.seller.director,
+            )
+            self.gln_edit = InputWidgetFactory.create_default_line_edit(
+                self,
+                text=getattr(self.seller, "gln", ""),
             )
             rows.append((
                 LabelFactory.create_label(
@@ -501,6 +509,29 @@ class RequisitesDialog(BaseEditDialog):
                     bg_color=(0, 0, 0, 0), text_color=None,
                 ),
                 self.director_edit,
+            ))
+            self.gln_edit.setPlaceholderText("13 цифр")
+            rows.append((
+                LabelFactory.create_label(
+                    self, "GLN:",
+                    bg_color=(0, 0, 0, 0), text_color=None,
+                ),
+                self.gln_edit,
+            ))
+        else:
+            self.ogrn_date_edit = (
+                InputWidgetFactory.create_default_line_edit(
+                    self,
+                    text=getattr(self.seller, "ogrn_date", ""),
+                )
+            )
+            self.ogrn_date_edit.setPlaceholderText("ДД.ММ.ГГГГ")
+            rows.append((
+                LabelFactory.create_label(
+                    self, "Дата ОГРН:",
+                    bg_color=(0, 0, 0, 0), text_color=None,
+                ),
+                self.ogrn_date_edit,
             ))
 
         form_container = LayoutFactory.create_form(
@@ -575,7 +606,7 @@ class RequisitesDialog(BaseEditDialog):
             phone, edo_id — пишутся всегда.
             mail — пишется, если пусто или содержит «@».
             kpp — пишется, если пусто или 9 цифр.
-            ogrn — пишется, если пусто или 13/15 цифр.
+            ogrn_date — пишется, если пусто или дата ДД.ММ.ГГГГ.
             Невалидное значение в модель не пишется, поле
             подсвечивается через set_error_state.
             Адрес уже обновлён через AddressDialog — здесь не трогается.
@@ -595,6 +626,19 @@ class RequisitesDialog(BaseEditDialog):
         if ogrn_ok:
             self.seller.ogrn = ogrn
 
+        ogrn_date_edit = getattr(self, "ogrn_date_edit", None)
+        if ogrn_date_edit is not None:
+            ogrn_date = ogrn_date_edit.text().strip()
+            ogrn_date_ok = (
+                    (ogrn_date == "")
+                    or (DateParser.parse_dotted(ogrn_date) is not None)
+            )
+            InputWidgetFactory.set_error_state(
+                ogrn_date_edit, not ogrn_date_ok,
+            )
+            if ogrn_date_ok:
+                self.seller.ogrn_date = ogrn_date
+
         kpp_edit = getattr(self, "kpp_edit", None)
         if kpp_edit is not None:
             kpp = kpp_edit.text().strip()
@@ -606,3 +650,14 @@ class RequisitesDialog(BaseEditDialog):
         director_edit = getattr(self, "director_edit", None)
         if director_edit is not None:
             self.seller.director = director_edit.text().strip()
+
+        gln_edit = getattr(self, "gln_edit", None)
+        if gln_edit is not None:
+            gln = gln_edit.text().strip()
+            gln_ok = (
+                    (gln == "")
+                    or (gln.isdigit() and len(gln) == 13)
+            )
+            InputWidgetFactory.set_error_state(gln_edit, not gln_ok)
+            if gln_ok:
+                self.seller.gln = gln

@@ -22,7 +22,11 @@ from PySide6.QtWidgets import QSpacerItem, QSizePolicy
 
 from ui.base.base_service_window import BaseServiceWindow
 from ui.factories.factories import (
-    ButtonFactory, LabelFactory, LayoutFactory, WindowBlockFactory,
+    ButtonFactory,
+    LabelFactory,
+    LayoutEdge,
+    LayoutFactory,
+    WindowBlockFactory,
 )
 from ui.styles import ColorCalculator, WindowStyle
 from services.returns_service import (
@@ -173,8 +177,16 @@ class ReturnsWindow(BaseServiceWindow):
             },
             "body": {
                 "type": "row",
-                "stretch_factors": [1, 1],
-                "alignment": Qt.AlignTop,
+                "settings": {
+                    "element_stretches": {0: 1, 1: 1},
+                    "element_alignment": Qt.AlignTop,
+                    "stretches": {
+                        0: {
+                            LayoutEdge.LEFT: 1,
+                            LayoutEdge.RIGHT: 1,
+                        },
+                    },
+                },
                 "items": [
                     {
                         "type": "stack",

@@ -11,10 +11,12 @@ class AddressModel:
     street: str = ""
     house: str = ""
     building: str = ""
+    apartment: str = ""
 
     def __str__(self) -> str:
         parts = [self.index, self.region_name, self.city,
-                 self.settlement, self.street, self.house, self.building]
+                 self.settlement, self.street, self.house,
+                 self.building, self.apartment]
         return ", ".join(p for p in parts if p)
 
     def is_empty(self) -> bool:
@@ -22,7 +24,7 @@ class AddressModel:
         return not any([
             self.index, self.region_code, self.region_name,
             self.city, self.settlement, self.street,
-            self.house, self.building
+            self.house, self.building, self.apartment
         ])
 
     def to_dict(self) -> dict:
@@ -36,6 +38,7 @@ class AddressModel:
         if self.street: data["street"] = self.street
         if self.house: data["house"] = self.house
         if self.building: data["building"] = self.building
+        if self.apartment: data["apartment"] = self.apartment
         return data
 
     @classmethod
@@ -51,6 +54,7 @@ class AddressModel:
             street=raw.get("street", ""),
             house=raw.get("house", ""),
             building=raw.get("building", ""),
+            apartment=raw.get("apartment", ""),
         )
 
 class Brand:
@@ -142,7 +146,8 @@ class Counterparty:
                   или "ООО «РВБ»".
         org_type — "ООО" или "ИП". По умолчанию "ООО".
         director — директор. Для ИП — ФИО, для ООО — отдельно.
-        inn, phone, mail, edo_id, ogrn, kpp, oktmo — реквизиты.
+        inn, phone, mail, edo_id, ogrn, ogrn_date, kpp, oktmo —
+        реквизиты. ogrn_date — дата присвоения ОГРН/ОГРНИП.
         address — AddressModel.
         keys — ключи для распознавания.
 
@@ -171,7 +176,8 @@ class Counterparty:
                  org_type: str = "ООО", director: str = "",
                  inn: str = "", address: AddressModel = None,
                  phone: str = "", mail: str = "", edo_id: str = "",
-                 ogrn: str = "", kpp: str = "", oktmo: str = "",
+                 ogrn: str = "", ogrn_date: str = "",
+                 kpp: str = "", oktmo: str = "",
                  keys: list = None):
         self.name = name or ""
         self.company = company or ""
@@ -183,6 +189,7 @@ class Counterparty:
         self.mail = mail or ""
         self.edo_id = edo_id or ""
         self.ogrn = ogrn or ""
+        self.ogrn_date = ogrn_date or ""
         self.kpp = kpp or ""
         self.oktmo = oktmo or ""
         self.keys = keys if keys is not None else []
@@ -210,7 +217,7 @@ class Counterparty:
         if self.org_type == "ИП":
             data["org_type"] = self.org_type
         for key in ("director", "inn", "phone", "mail",
-                    "edo_id", "ogrn", "kpp", "oktmo"):
+                    "edo_id", "ogrn", "ogrn_date", "kpp", "oktmo"):
             value = getattr(self, key, "")
             if value and value.strip():
                 data[key] = value
@@ -246,6 +253,22 @@ class Counterparty:
             mail=data.get("mail", ""),
             edo_id=data.get("edo_id", ""),
             ogrn=data.get("ogrn", ""),
+            ogrn_date=data.get("ogrn_date", ""),
+            kpp=data.get("kpp", ""),
+            oktmo=data.get("oktmo", ""),
+            keys=data.get("keys", []),
+        )
+        return cls(
+            name=name if isinstance(name, str) else "",
+            company=company if isinstance(company, str) else "",
+            org_type=cls._safe_org_type(data.get("org_type", "ООО")),
+            director=data.get("director", ""),
+            inn=data.get("inn", ""),
+            address=AddressModel.from_dict(data.get("address") or {}),
+            phone=data.get("phone", ""),
+            mail=data.get("mail", ""),
+            edo_id=data.get("edo_id", ""),
+            ogrn=data.get("ogrn", ""),
             kpp=data.get("kpp", ""),
             oktmo=data.get("oktmo", ""),
             keys=data.get("keys", []),
@@ -265,6 +288,8 @@ class Seller(Counterparty):
         brands — связанные Brand.
         tax — налоговая ставка.
         priority — приоритет 1..3, дефолт 2.
+        gln — GLN продавца для ГЛНМеста. Только у Seller,
+              у Counterparty этого поля нет. Пусто — не пишем.
     """
 
     @staticmethod
@@ -291,18 +316,22 @@ class Seller(Counterparty):
                  org_type: str = "ООО", director: str = "",
                  inn: str = "", address: AddressModel = None,
                  phone: str = "", mail: str = "", edo_id: str = "",
-                 ogrn: str = "", kpp: str = "", oktmo: str = "",
+                 ogrn: str = "", ogrn_date: str = "",
+                 kpp: str = "", oktmo: str = "",
                  keys: list = None, brands: list = None,
-                 tax: int = 5, priority: int = 2):
+                 tax: int = 5, priority: int = 2,
+                 gln: str = ""):
         super().__init__(
             name=name, company=company, org_type=org_type,
             director=director, inn=inn, address=address,
             phone=phone, mail=mail, edo_id=edo_id,
-            ogrn=ogrn, kpp=kpp, oktmo=oktmo, keys=keys,
+            ogrn=ogrn, ogrn_date=ogrn_date,
+            kpp=kpp, oktmo=oktmo, keys=keys,
         )
         self.brands = brands if brands is not None else []
         self.tax = tax
         self.priority = priority
+        self.gln = gln or ""
 
     def add_brand(self, brand: Brand):
         """Добавляет бренд и синхронизирует обратную сторону.
@@ -343,6 +372,8 @@ class Seller(Counterparty):
             data["priority"] = self.priority
         if self.brands:
             data["brands"] = [b.name for b in self.brands]
+        if self.gln and self.gln.strip():
+            data["gln"] = self.gln
         return data
 
     @classmethod
@@ -353,6 +384,8 @@ class Seller(Counterparty):
         seller = super().from_dict(data)
         seller.tax = data.get("tax", 5)
         seller.priority = cls._safe_priority(data.get("priority", 2))
+        gln = data.get("gln", "")
+        seller.gln = gln if isinstance(gln, str) else ""
         if brands_by_name:
             for brand_name in data.get("brands", []):
                 brand = brands_by_name.get(brand_name)

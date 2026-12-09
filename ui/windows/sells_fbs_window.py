@@ -173,12 +173,18 @@ class SellsFBSWindow(BaseServiceWindow):
                 "type": "header",
                 "rows": [
                     {"widgets": [self.path_selector]},
-                    {"widgets": [self.status_label]}
+                    {
+                        "widgets": [self.status_label],
+                        "element_stretches": {0: 1},
+                    },
                 ]
             },
             "body": {
                 "type": "row",
-                "alignment": Qt.AlignTop,
+                "settings": {
+                    "element_alignment": Qt.AlignTop,
+                    "stretches": {0: 1},
+                },
                 "items": [
                     {
                         "type": "stack",

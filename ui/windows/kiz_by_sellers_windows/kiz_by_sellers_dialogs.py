@@ -209,14 +209,14 @@ class KizBySellersDialog(BaseEditDialog):
 
     @log_button_action("btn_distribute", "Ошибка в on_distribute: {e}")
     def on_distribute(self) -> None:
-        """Распределение BestMark-файла по продавцам + XML.
+        """Распределение BestMark-файла по продавцам.
 
         Роль:
             Проверяет выбор файла и продавца, берёт target_dir у
-            родительского окна, получает подписантов через
-            MainWindow.get_signers, создаёт KizBySellersService
-            с signers в конструкторе и запускает distribute в
-            фоновом потоке. Результат — в _on_finished.
+            родительского окна, создаёт KizBySellersService и
+            запускает distribute в фоновом потоке. Любое исключение
+            до старта потока показывается пользователю явно, а не
+            тонет в декораторе.
         """
         if not self._source_file or self._selected_seller is None:
             self._update_button_state()
@@ -236,32 +236,49 @@ class KizBySellersDialog(BaseEditDialog):
             )
             return
 
-        main_window = getattr(parent_win, "main_window", None)
-        signers = main_window.get_signers() if main_window else []
-
         if self.logger:
             self.logger.debug(
-                f"on_distribute: продавцов {len(self._sellers)}, "
-                f"подписантов {len(signers)}"
+                f"on_distribute: продавцов {len(self._sellers)}"
             )
 
-        service = KizBySellersService(
-            self._log_manager_v2, self._sellers,
-            signers=signers,
-        )
+        try:
+            service = KizBySellersService(
+                self._log_manager_v2, self._sellers,
+            )
+        except Exception as e:
+            if self.logger:
+                self.logger.critical(
+                    f"on_distribute: не удалось создать сервис: {e}",
+                    can_influence=False,
+                )
+            return
 
         self._btn_distribute.setEnabled(False)
 
-        ThreadFactory.run_in_thread(
-            target_func=service.distribute,
-            args=(
-                target_dir,
-                self._source_file,
-                self._selected_seller,
-            ),
-            on_finished=self._on_finished,
-            error_callback=self._on_error,
-        )
+        try:
+            ThreadFactory.run_in_thread(
+                target_func=service.distribute,
+                args=(
+                    target_dir,
+                    self._source_file,
+                    self._selected_seller,
+                ),
+                on_finished=self._on_finished,
+                error_callback=self._on_error,
+            )
+        except Exception as e:
+            if self.logger:
+                self.logger.critical(
+                    f"on_distribute: не удалось запустить поток: {e}",
+                    can_influence=False,
+                )
+            NotificationDialog.notify(
+                parent=parent_win,
+                text=f"Не удалось запустить фоновую задачу: {e}",
+                bg_color=self.bg_color,
+                title_text="Ошибка",
+            )
+            self._btn_distribute.setEnabled(True)
 
     def _on_finished(self, result) -> None:
         """Обработчик успешного завершения фонового потока.
@@ -306,15 +323,37 @@ class KizBySellersDialog(BaseEditDialog):
     def _on_error(self, msg) -> None:
         """Обработчик исключения в фоновом потоке.
 
-        Вход: msg — строка исключения.
-        Роль: debug + notify + разблокировка кнопки.
+        Вход: msg — строка исключения (может содержать traceback,
+              в зависимости от ThreadFactory).
+        Роль: пишет полный текст в лог (CRITICAL, не debug),
+              показывает уведомление, разблокирует кнопку.
         """
         if self.logger:
-            self.logger.debug(f"Ошибка распределения: {msg}")
-        NotificationDialog.notify(
-            parent=self.parent(),
-            text=f"Ошибка распределения: {msg}",
-            bg_color=self.bg_color,
-            title_text="Ошибка",
-        )
-        self._btn_distribute.setEnabled(True)
+            self.logger.critical(
+                f"Ошибка распределения в потоке: {msg}",
+                can_influence=False,
+            )
+
+        parent = self.parent()
+        try:
+            NotificationDialog.notify(
+                parent=parent,
+                text=f"Распределение не выполнено: {msg}",
+                bg_color=self.bg_color,
+                title_text="Ошибка",
+            )
+        except Exception as e:
+            if self.logger:
+                self.logger.critical(
+                    f"_on_error: не удалось показать уведомление: {e}",
+                    can_influence=False,
+                )
+
+        try:
+            self._btn_distribute.setEnabled(True)
+        except Exception as e:
+            if self.logger:
+                self.logger.critical(
+                    f"_on_error: не удалось разблокировать кнопку: {e}",
+                    can_influence=False,
+                )

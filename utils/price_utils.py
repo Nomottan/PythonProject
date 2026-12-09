@@ -1,6 +1,7 @@
 import random
 from dataclasses import dataclass
 from typing import Optional, List
+from decimal import Decimal, ROUND_HALF_UP
 from utils.parsers import NumberParser
 from utils.kiz_utils import KizUtils
 
@@ -158,6 +159,145 @@ class PriceUtils:
         else:
             raw = (rng or random).randint(low, high)
         return ((raw + 9) // 9) * 9
+
+class VatCalculator:
+    """Расчёт НДС для строк документа.
+
+    Назначение:
+        Единая точка расчёта сумм НДС. Не зависит от XML,
+        Excel и моделей. Работает только с Decimal.
+
+    Роль в программе:
+        Вызывается из билдеров УПД/счёта-фактуры и из
+        формирования файлов продаж. Округление — до копеек,
+        ROUND_HALF_UP.
+
+    Публичный API:
+        round_money — округление до 0.01.
+        calculate_added — НДС сверху.
+        calculate_included — НДС включён в сумму.
+        format_rate — строка для НалСт.
+    """
+
+    MONEY_QUANT = Decimal("0.01")
+    HUNDRED = Decimal("100")
+
+    @staticmethod
+    def _to_decimal(value) -> Decimal:
+        """Приводит число к Decimal без потери точности строки."""
+        if isinstance(value, Decimal):
+            return value
+        return Decimal(str(value))
+
+    @classmethod
+    def round_money(cls, value) -> Decimal:
+        """Округляет денежное значение до 0.01.
+
+        Вход: value — int, float, str или Decimal.
+        Выход: Decimal, округлённый ROUND_HALF_UP до 0.01.
+        """
+        return cls._to_decimal(value).quantize(
+            cls.MONEY_QUANT, rounding=ROUND_HALF_UP,
+        )
+
+    @classmethod
+    def calculate_added(cls, sum_no_vat, rate: Optional[int]
+                        ) -> tuple[Decimal, Decimal, Decimal]:
+        """Считает НДС сверху.
+
+        Вход:
+            sum_no_vat — сумма без НДС.
+            rate — ставка 5/7/10/20/22 или None для «без НДС».
+
+        Выход:
+            (sum_no_vat, vat_sum, sum_with_vat) — Decimal.
+
+        Формула:
+            vat_sum = sum_no_vat * rate / 100
+            sum_with_vat = sum_no_vat + vat_sum
+        """
+        base = cls.round_money(sum_no_vat)
+        if rate is None:
+            return base, cls.round_money(0), base
+        rate_dec = Decimal(rate)
+        vat_sum = cls.round_money(
+            base * rate_dec / cls.HUNDRED
+        )
+        total = cls.round_money(base + vat_sum)
+        return base, vat_sum, total
+
+    @classmethod
+    def calculate_included(cls, sum_with_vat, rate: Optional[int]
+                           ) -> tuple[Decimal, Decimal, Decimal]:
+        """Считает НДС, включённый в сумму.
+
+        Вход:
+            sum_with_vat — сумма с НДС.
+            rate — ставка 5/7/10/20/22 или None для «без НДС».
+
+        Выход:
+            (sum_no_vat, vat_sum, sum_with_vat) — Decimal.
+
+        Формула:
+            sum_no_vat = sum_with_vat * 100 / (100 + rate)
+            vat_sum = sum_with_vat - sum_no_vat
+        """
+        total = cls.round_money(sum_with_vat)
+        if rate is None:
+            return total, cls.round_money(0), total
+        rate_dec = Decimal(rate)
+        no_vat = cls.round_money(
+            total * cls.HUNDRED / (cls.HUNDRED + rate_dec)
+        )
+        vat_sum = cls.round_money(total - no_vat)
+        return no_vat, vat_sum, total
+
+    @staticmethod
+    def format_rate(rate: Optional[int]) -> str:
+        """Возвращает значение для НалСт.
+
+        Вход: rate — ставка или None.
+        Выход: "5%" / "20%" / "без НДС".
+        """
+        if rate is None:
+            return "без НДС"
+        return f"{rate}%"
+
+
+class PriceFallback:
+    """Резервная цена, если цена не передана.
+
+    Назначение:
+        Универсальная заглушка для УПД и файлов продаж.
+        Если цена не передана или не положительная — возвращает
+        случайное целое от 20 до 50 включительно.
+
+    Роль в программе:
+        Вызывается перед расчётом сумм. Не зависит от моделей,
+        XML и Excel. Для тестов можно передать random.Random.
+    """
+
+    MIN_PRICE = 20
+    MAX_PRICE = 50
+
+    @classmethod
+    def resolve(cls, price, rng: Optional[random.Random] = None) -> int:
+        """Возвращает переданную цену или резервную.
+
+        Вход:
+            price — цена из файла/модели или None.
+            rng — опциональный random.Random для детерминизма.
+
+        Выход:
+            int > 0. Если price положительная — она; иначе
+            randint(20, 50).
+        """
+        normalized = NumberParser.to_int(price)
+        if normalized is not None and normalized > 0:
+            return normalized
+        return (rng or random).randint(
+            cls.MIN_PRICE, cls.MAX_PRICE,
+        )
 
 @dataclass
 class FillStats:

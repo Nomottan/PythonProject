@@ -6,7 +6,7 @@
 и вычисление цветов — здесь. SellersWindow наследует это окно.
 """
 
-from PySide6.QtWidgets import QMainWindow, QWidget, QHBoxLayout
+from PySide6.QtWidgets import QMainWindow
 
 from models.models import Counterparty
 from services.counterparties_service import CounterpartiesService
@@ -173,14 +173,6 @@ class CounterpartiesWindow(QMainWindow):
         )
         return self.bg_color
 
-        dr, dg, db = modifier[:3]
-        return ColorCalculator.derive(
-            parent_bg,
-            r_fn=lambda r: ColorCalculator.clamp(r + dr),
-            g_fn=lambda g: ColorCalculator.clamp(g + dg),
-            b_fn=lambda b: ColorCalculator.clamp(b + db),
-        )
-
     def _row_bg_color(self):
         """Цвет строки от вычисленного bg_color окна."""
         r_div, g_div, b_div = self.ROW_BG_DIVIDERS
@@ -200,60 +192,46 @@ class CounterpartiesWindow(QMainWindow):
 
     def _add_row(self, item: Counterparty) -> None:
         """Добавляет строку контрагента."""
-        row = QWidget()
-        row.setObjectName("counterparty_row")
-
+        row = None
         row_bg = self._row_bg_color()
         name_bg = self._button_bg_color(row_bg)
         button_bg = self._button_bg_color(name_bg)
-        WidgetStyle.apply_panel(row, (0, 0, 0, 0), border_radius=6)
-
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(4)
-        layout.addStretch()
 
         del_btn = ButtonFactory.create_delete_button(
             self,
             callback=lambda: self._on_delete(row, item),
             size=(25, 25),
         )
-        layout.addWidget(del_btn)
-
-        layout.addWidget(
-            self._create_name_widget(self, item, name_bg)
-        )
-        layout.addWidget(
-            self._create_legal_name_widget(item, button_bg)
-        )
-
         company_btn = ButtonFactory.create_button(
             self, "Компания", button_bg, fixed_size=(90, 30),
         )
         company_btn.clicked.connect(lambda: self._edit_company(item))
-        layout.addWidget(company_btn)
-
         requisites_btn = ButtonFactory.create_button(
             self, "Реквизиты", button_bg, fixed_size=(90, 30),
         )
         requisites_btn.clicked.connect(
             lambda: self._edit_requisites(item)
         )
-        layout.addWidget(requisites_btn)
-
-        self._add_extra_buttons(layout, item, button_bg)
-        layout.addStretch()
-
-        self.items_layout.addWidget(row)
-
-    def _add_extra_buttons(self, layout, item: Counterparty,
-                           button_bg) -> None:
-        """Добавляет кнопку «Доп» для ключей без приоритета."""
         extra_btn = ButtonFactory.create_button(
             self, "Доп", button_bg, fixed_size=(70, 30),
         )
         extra_btn.clicked.connect(lambda: self._edit_keys(item))
-        layout.addWidget(extra_btn)
+
+        row = LayoutFactory.create_row(
+            self,
+            del_btn,
+            self._create_name_widget(self, item, name_bg),
+            self._create_legal_name_widget(item, button_bg),
+            company_btn,
+            requisites_btn,
+            extra_btn,
+            stretches={0: 1},
+            spacing=4,
+            margins=(4, 2, 4, 2),
+            object_name="counterparty_row",
+        )
+        WidgetStyle.apply_panel(row, (0, 0, 0, 0), border_radius=6)
+        self.items_layout.addWidget(row)
 
     # ---------- Обработчики ----------
 

@@ -135,6 +135,10 @@ class KizBySellersWindow(BaseServiceWindow):
             },
             "body": {
                 "type": "row",
+                "settings": {
+                    "element_alignment": Qt.AlignTop,
+                    "stretches": {0: 1},
+                },
                 "items": [
                     self.btn_accumulate,
                     self.btn_open_distribute,

@@ -61,6 +61,7 @@ class SalesFileGenerator:
             from_seller_name — продавец-отправитель (для имени файла).
             to_seller_name — продавец-получатель (для имени файла).
             to_seller_inn — ИНН получателя (для имени файла).
+            from_seller_tax — ставка НДС продавца-отправителя.
             product_name — наименование продукта (пишется в каждую
                            строку).
             raw_kiz — полный КИЗ; KizUtils.clean_kiz_for_storage
@@ -82,6 +83,11 @@ class SalesFileGenerator:
             storage_list пуст → ValueError.
             WorkbookWriter.append вернул False → RuntimeError.
         """
+        self._log_debug(
+            f"add_sale_row: from={from_seller_name!r}, "
+            f"to={to_seller_name!r}, inn={to_seller_inn!r}, "
+            f"tax={from_seller_tax!r}, kiz={raw_kiz[:30]}..."
+        )
         storage_list = KizUtils.clean_kiz_for_storage(
             raw_kiz, logger=self._logger,
         )
@@ -90,11 +96,14 @@ class SalesFileGenerator:
                 f"Не удалось получить сокращённый КИЗ "
                 f"из {raw_kiz[:30]}..."
             )
-
+        self._log_debug(
+            f"add_sale_row: КИЗов после очистки: {len(storage_list)}"
+        )
         safe_from = TextUtils.sanitize_filename(from_seller_name)
         safe_to = TextUtils.sanitize_filename(to_seller_name)
         file_name = f"{safe_from} - {safe_to} _ {to_seller_inn}.xlsx"
         file_path = self.work_folder / file_name
+        self._log_debug(f"add_sale_row: файл {file_path}")
         if from_seller_tax is None:
             from_seller_tax = 5
         tax = from_seller_tax
@@ -108,7 +117,10 @@ class SalesFileGenerator:
             )
             if not ok:
                 raise RuntimeError(f"Ошибка записи в {file_path}")
-
+        self._log_debug(
+            f"add_sale_row: записано строк {len(storage_list)} "
+            f"в {file_path.name}"
+        )
         if file_path not in self.created_files:
             self.created_files.append(file_path)
             self._file_to_receiver[file_path] = to_seller_name
@@ -179,9 +191,6 @@ class SalesFileGenerator:
         """
         if self._logger is not None:
             self._logger.debug(message)
-        else:
-            # Префикс [DEBUG] только в fallback — Logger сам знает про уровень.
-            print(f"[DEBUG] {message}")
 
 class SalesFileKizReader:
     """Читает КИЗы из файла продаж.

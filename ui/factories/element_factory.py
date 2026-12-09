@@ -13,7 +13,7 @@ QSS собирается через ui.styles.WidgetStyle.apply_label.
 """
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QLabel, QSizePolicy
 
 from ui.styles import WidgetStyle
 
@@ -62,6 +62,10 @@ class StatusLabel(QLabel):
         super().__init__(text, parent)
         self.setAlignment(alignment)
         self.setWordWrap(True)
+        self.setSizePolicy(
+            QSizePolicy.Expanding,
+            QSizePolicy.Preferred,
+        )
 
         WidgetStyle.apply_label(
             self, bg_color, text_color, padding, border_radius,
@@ -82,6 +86,7 @@ class LabelFactory:
 
     Публичный API:
         create_label — универсальная метка.
+        create_labels_from_config — массовое создание меток.
         create_header_label — заголовок окна.
         create_status_label — StatusLabel с сигналом.
     """
@@ -139,7 +144,7 @@ class LabelFactory:
                         _h()
                         event.accept()
                         return
-                    super(QLabel, _lbl).mousePressEvent(event)
+                    QLabel.mousePressEvent(_lbl, event)
 
                 lbl.mousePressEvent = _mouse_press
         if object_name:
@@ -167,6 +172,85 @@ class LabelFactory:
             font_size, font_family, font_weight, extra_style=extra_style,
         )
         return lbl
+
+    @staticmethod
+    def create_labels_from_config(parent, configs: list[dict],
+                                  defaults: dict | None = None,
+                                  set_attrs: bool = False) -> dict:
+        """Создаёт набор меток по списку словарей.
+
+        Вход:
+            parent — родительский виджет.
+            configs — список словарей. Обязательный ключ attr.
+                      Остальные ключи совпадают с create_label:
+                      text, bg_color, text_color, padding,
+                      border_radius, fixed_size, fixed_width,
+                      fixed_height, alignment, font_family,
+                      font_size, object_name, cursor_shape, border,
+                      font_weight, extra_style, word_wrap, tooltip,
+                      min_size, max_size, clickable, on_click.
+            defaults — общие параметры create_label. Сливаются
+                       с каждым config: config перекрывает defaults.
+                       Ключ attr в defaults запрещён.
+            set_attrs — True → установить метки на parent
+                        через setattr(attr).
+
+        Выход:
+            dict {attr: QLabel}.
+
+        Роль:
+            Массовое создание меток без кортежей. Общие настройки
+            задаются один раз, отличия — в configs.
+        """
+        common = dict(defaults or {})
+        if "attr" in common:
+            raise ValueError(
+                "LabelFactory.create_labels_from_config: "
+                "defaults не должен содержать attr"
+            )
+
+        created = {}
+
+        for config in configs:
+            merged = {**common, **config}
+            attr = (merged.get("attr") or "").strip()
+            if not attr:
+                raise ValueError(
+                    "LabelFactory.create_labels_from_config: "
+                    "в конфиге отсутствует attr"
+                )
+
+            label = LabelFactory.create_label(
+                parent,
+                text=merged.get("text", ""),
+                bg_color=merged.get("bg_color", (0, 0, 0, 0)),
+                text_color=merged.get("text_color"),
+                padding=merged.get("padding", "4px 8px"),
+                border_radius=merged.get("border_radius", 5),
+                fixed_size=merged.get("fixed_size"),
+                fixed_width=merged.get("fixed_width"),
+                fixed_height=merged.get("fixed_height"),
+                alignment=merged.get("alignment", Qt.AlignCenter),
+                font_family=merged.get("font_family"),
+                font_size=merged.get("font_size"),
+                object_name=merged.get("object_name"),
+                cursor_shape=merged.get("cursor_shape"),
+                border=merged.get("border", "none"),
+                font_weight=merged.get("font_weight"),
+                extra_style=merged.get("extra_style", ""),
+                word_wrap=merged.get("word_wrap", False),
+                tooltip=merged.get("tooltip"),
+                min_size=merged.get("min_size"),
+                max_size=merged.get("max_size"),
+                clickable=merged.get("clickable", False),
+                on_click=merged.get("on_click"),
+            )
+
+            created[attr] = label
+            if set_attrs:
+                setattr(parent, attr, label)
+
+        return created
 
     @staticmethod
     def create_header_label(parent, text, alignment=Qt.AlignCenter,

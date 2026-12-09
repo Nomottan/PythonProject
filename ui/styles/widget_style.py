@@ -33,6 +33,7 @@ class WidgetStyle:
     """
 
     # ---------- Общие настройки ----------
+    ERROR_COLOR = (231, 76, 60)
 
     @staticmethod
     def apply_common(widget, object_name=None, cursor_shape=None,
@@ -235,18 +236,32 @@ class WidgetStyle:
         """QSS для QLineEdit.
 
         Вход: edit — QLineEdit; остальные параметры — стиль.
-              error_state — True для подсветки ошибки (красная рамка).
+              error_state — True для подсветки ошибки. Цвет рамки
+              вычисляется от bg_color через ColorCalculator.error_color.
 
         Выход: нет.
         Роль: единая сборка QSS поля ввода.
         """
         text_c = WidgetStyle._effective_text_for(edit, bg_color, text_color)
         selector = SelectorBuilder.build("QLineEdit", edit.objectName() or None)
+        error_border = (
+            f"2px solid "
+            f"{ColorCalculator.to_str(WidgetStyle.ERROR_COLOR)}"
+        )
+        error_border = border
+        if error_state:
+            error_color = ColorCalculator.error_color(bg_color)
+            if error_color is not None:
+                error_border = (
+                    f"2px solid "
+                    f"{ColorCalculator.to_str(error_color)}"
+                )
+
         style = QssBuilder.base_rule(
             selector,
             bg_color=bg_color,
             text_color=text_c,
-            border="2px solid #e74c3c" if error_state else border,
+            border=error_border,
             border_radius=border_radius,
             padding=padding,
             font_size=font_size,

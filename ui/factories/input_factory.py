@@ -65,25 +65,31 @@ class InputWidgetFactory:
 
     @staticmethod
     def set_error_state(widget, is_error: bool) -> None:
-        """Переключает визуальное состояние ошибки, не теряя исходную стилизацию."""
+        """Переключает визуальное состояние ошибки.
+
+        Вход:
+            widget — поле ввода.
+            is_error — True включает рамку ошибки.
+
+        Выход: нет.
+
+        Роль:
+            Не меняет исходную стилизацию. Для полей, созданных
+            фабрикой, использует _style_kwargs. Для остальных
+            создаёт нейтральные kwargs без raw QSS и hex.
+        """
         if not hasattr(widget, "_style_kwargs"):
-            # Fallback: прямая установка стиля ошибки
-            if is_error:
-                widget.setStyleSheet("QLineEdit { border: 2px solid #e74c3c; border-radius: 3px; padding: 3px; background: transparent; }")
-            else:
-                widget.setStyleSheet("QLineEdit { border: 1px solid #5a4a5c; border-radius: 3px; padding: 3px; background: transparent; }")
-            # Устанавливаем _style_kwargs для будущих вызовов
             widget._style_kwargs = {
-                "bg_color": (60, 50, 70, 0.9),
+                "bg_color": BaseWidgetFactory.resolve_element_bg(widget),
                 "text_color": None,
-                "border": "1px solid #5a4a5c",
+                "border": "none",
                 "border_radius": 3,
                 "padding": "3px",
                 "font_size": None,
                 "font_family": None,
                 "extra_style": "",
             }
-            return
+
         kwargs = dict(widget._style_kwargs)
         kwargs["error_state"] = is_error
         WidgetStyle.apply_line_edit(widget, **kwargs)

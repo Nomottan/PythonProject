@@ -18,13 +18,12 @@
 from pathlib import Path
 
 from PySide6.QtCore import QMetaObject, Qt, QThread, Signal, Slot
-from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QHBoxLayout, QWidget,
-)
+from PySide6.QtWidgets import QApplication, QMainWindow
 
 from ui.factories.factories import (
     LabelFactory, StatusLogFactory, WindowFactory,
     ThreadFactory, FileDialogFactory, ButtonFactory, LayoutFactory,
+    LayoutEdge,
 )
 from ui.styles import ColorCalculator
 from utils.log_tools.decorators import log_button_action
@@ -242,16 +241,21 @@ class BaseServiceWindow(QMainWindow):
         return row, btn, lbl
 
     def _create_accumulate_row(self):
-        """Создаёт нижнюю строку с кнопкой «Собрать продажи»."""
-        row = QHBoxLayout()
-        row.addStretch()
+        """Создаёт нижний ряд с кнопкой «Собрать продажи»."""
         btn = ButtonFactory.create_button(
             self, "Собрать продажи", (60, 90, 120, 0.8),
             padding="8px 16px", fixed_size=(160, 35),
         )
         btn.clicked.connect(self.on_accumulate_sales)
-        row.addWidget(btn)
-        return row
+        return LayoutFactory.create_row(
+            self,
+            btn,
+            stretches={
+                0: {
+                    LayoutEdge.LEFT: 1,
+                },
+            },
+        )
 
     def _add_service_page(self, header_widget, box_widget,
                           accumulate_row=None):
@@ -260,7 +264,7 @@ class BaseServiceWindow(QMainWindow):
         Вход:
             header_widget — верхний лейбл (desc_label / header_label).
             box_widget — центральный бокс (из WindowBlockFactory).
-            accumulate_row — QLayout с кнопкой «Собрать продажи»
+            accumulate_row — QWidget-ряд с кнопкой «Собрать продажи»
                             или None, если операция не нужна.
 
         Выход: QVBoxLayout — созданная страница.

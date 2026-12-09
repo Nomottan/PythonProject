@@ -16,17 +16,31 @@ import json
 import sys
 from pathlib import Path
 
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget,
-                               QVBoxLayout, QHBoxLayout)
+from PySide6.QtWidgets import (
+    QApplication,
+    QMainWindow,
+    QWidget,
+    QVBoxLayout,
+)
 from PySide6.QtCore import QTimer, Qt
 from ui.windows import SellsFBSWindow
 from ui.windows.compare_windows.compare_window import CompareWindow
+from ui.windows.upd_xml_windows.upd_xml_window import UpdXMLWindow
 from ui.windows.kiz_by_sellers_windows import KizBySellersWindow
 from ui.windows.returns_windows.returns_window import ReturnsWindow
 from ui.windows.planner_windows import PlannerWindow
-from ui.windows.dict_models_windows import (SellersWindow, BrandsWindow, StaffWindow, CounterpartiesWindow)
+from ui.windows.dict_models_windows import (
+    SellersWindow,
+    BrandsWindow,
+    StaffWindow,
+    CounterpartiesWindow)
 from ui.managers.window_manager import WindowManager
-from ui.factories.factories import ButtonFactory, LayoutFactory, DroplistFactory
+from ui.factories.factories import (
+    ButtonFactory,
+    LayoutEdge,
+    LayoutFactory,
+    DroplistFactory,
+)
 from ui.widgets.planner_quick_view import PlannerQuickView
 from utils.datetime_utils import DateTimeUtils
 from utils.path_manager import PathManager
@@ -176,17 +190,22 @@ class MainWindow(QMainWindow):
         # ============================================================
         # 2. ИНИЦИАЛИЗАЦИЯ ЭЛЕМЕНТОВ
         # ============================================================
+        padding = "8px 8px"
+        sizes = (250, 30)
+        color = (70, 90, 100, 0.8)
         _main_button_configs = [
-            ("btn_chz_mp", "Подготовка к списанию кодов по отчётам", (70, 90, 100, 0.8), "8px 16px", None),
-            ("btn_returns", "Подготовка к возврату в оборот", (70, 90, 100, 0.8), "8px 16px", None),
-            ("btn_kiz_by_sellers", "Продажи КИЗов", (70, 90, 100, 0.8), "8px 16px", None),
-            ("btn_compare", "Сравнение поставок", (100, 90, 70, 0.8), "8px 16px", None),
+            ("btn_chz_mp","Подготовка к списанию кодов по отчётам",color , padding, sizes),
+            ("btn_returns","Подготовка к возврату в оборот",color , padding, sizes),
+            ("btn_kiz_by_sellers", "Продажи КИЗов", color , padding, sizes),
+            ("btn_upd_xml", "Создание УПД XML", color , padding, sizes),
+            ("btn_compare", "Сравнение поставок", (100, 90, 70, 0.8), padding, sizes),
         ]
 
         _main_handlers = {
             "btn_chz_mp": "open_sells_fbs_window",
             "btn_returns": "open_returns_window",
             "btn_kiz_by_sellers": "open_kiz_by_sellers_window",
+            "btn_upd_xml": "open_upd_xml_window",
             "btn_compare": "open_compare_window",
         }
 
@@ -222,18 +241,20 @@ class MainWindow(QMainWindow):
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.setSpacing(10)
 
-        top_area = QHBoxLayout()
-        top_area.setAlignment(Qt.AlignTop)
-        top_area.addWidget(self.directories_dropdown, alignment=Qt.AlignTop)
-        top_area.addStretch(1)
-        top_area.addWidget(self.datetime_btn, alignment=Qt.AlignTop)
-
-        main_layout.addLayout(top_area)
+        top_area = LayoutFactory.create_row(
+            self,
+            self.directories_dropdown,
+            self.datetime_btn,
+            stretches={1: 1},
+            element_alignment=Qt.AlignTop,
+            spacing=6,
+        )
+        main_layout.addWidget(top_area)
 
         main_layout.addStretch(1)
         quick_row = LayoutFactory.create_row(
-            self, self.planner_quick_view,
-            alignment=Qt.AlignCenter,
+            self,
+            self.planner_quick_view,
         )
         main_layout.addWidget(quick_row)
 
@@ -242,9 +263,9 @@ class MainWindow(QMainWindow):
             self.btn_chz_mp,
             self.btn_returns,
             self.btn_kiz_by_sellers,
+            self.btn_upd_xml,
             self.btn_compare,
-            alignment=Qt.AlignCenter,
-            spacing=10
+            element_alignment=Qt.AlignHCenter,
         )
 
         main_layout.addStretch(1)
@@ -496,6 +517,34 @@ class MainWindow(QMainWindow):
         window.show()
         self.logger.debug(
             "open_kiz_by_sellers_window: окно создано заново"
+        )
+
+    @log_button_action(
+        "open_upd_xml_window",
+        "Ошибка при открытии окна 'Создание УПД XML': {e}",
+    )
+    def open_upd_xml_window(self):
+        """Открывает окно «Создание УПД XML» или активирует открытое.
+
+        Роль:
+            Повторное нажатие поднимает существующее окно, а не
+            создаёт второе. Окно регистрируется в WindowManager
+            через BaseServiceWindow.
+        """
+        existing = self.window_manager.get_window(UpdXMLWindow)
+        if existing is not None:
+            existing.raise_()
+            existing.activateWindow()
+            self.logger.debug(
+                "open_upd_xml_window: окно активировано"
+            )
+            return
+        window = UpdXMLWindow(
+            self, log_manager_v2=self.log_manager_v2,
+        )
+        window.show()
+        self.logger.debug(
+            "open_upd_xml_window: окно создано заново"
         )
 
     # ============================================================

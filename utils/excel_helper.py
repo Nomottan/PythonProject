@@ -65,16 +65,37 @@ class ExcelHelper:
             return False
 
     @staticmethod
-    def find_header_row_and_columns(sheet, header_variants: dict,
-                                    max_rows: int = 15,
-                                    max_cols: int = 20) -> tuple:
-        """Ищет строку с заголовками и соответствие «поле → индекс столбца».
+    def _default_header_normalizer(value) -> str:
+        """Нормализует заголовок по умолчанию."""
+        return str(value).strip().lower()
+
+    @staticmethod
+    def find_header_row_and_columns(
+            sheet, header_variants: dict,
+            max_rows: int = 15,
+            max_cols: int = 20,
+            min_score: int = 2,
+            require_name: bool = True,
+            allow_single_name: bool = False,
+            early_exit_pairs=None,
+            normalize_func=None) -> tuple:
+        """Ищет строку с заголовками и соответствие «поле → индекс».
 
         Вход:
-            sheet — лист openpyxl (или адаптер XlsReader/CsvReader).
+            sheet — лист openpyxl или адаптер XlsReader/CsvReader.
             header_variants — dict {поле: [варианты заголовков]}.
             max_rows — сколько первых строк сканировать.
             max_cols — сколько первых столбцов сканировать.
+            min_score — минимальное число найденных полей.
+            require_name — требовать ли поле name.
+            allow_single_name — разрешить вернуть строку только
+                                с одним name, если min_score не достигнут.
+            early_exit_pairs — пары полей для раннего выхода.
+                               None — старое поведение:
+                               name+shk и name+count.
+                               Пустой tuple — без раннего выхода.
+            normalize_func — функция нормализации заголовка.
+                             None — strip + lower.
 
         Выход:
             (row_index, columns_dict) — 1-based номер строки и
@@ -82,19 +103,24 @@ class ExcelHelper:
             (None, None) — если строка не найдена.
 
         Роль:
-            Точный перенос DataLoader._find_header_row_and_columns.
-            Правила:
-              - Ранний выход, если в строке нашлись name + shk
-                или name + count.
-              - Иначе запоминается лучшая строка по score
-                (число найденных полей).
-              - Порог: best_score >= 2 и наличие name в лучшей
-                строке. Иначе — (None, None).
+            Обратная совместимость со старым вызовом сохранена.
+            Новые параметры нужны для гибкого поиска УПД:
+            синонимы, один name, отключение раннего выхода.
         """
+        if early_exit_pairs is None:
+            early_exit_pairs = (
+                ("name", "shk"),
+                ("name", "count"),
+            )
+        if normalize_func is None:
+            normalize_func = ExcelHelper._default_header_normalizer
+
         all_variants = {}
         for field, variants in header_variants.items():
-            for v in variants:
-                all_variants[v.lower().strip()] = field
+            for variant in variants:
+                key = normalize_func(variant)
+                if key:
+                    all_variants[key] = field
 
         best_score = 0
         best_row = None
@@ -113,28 +139,160 @@ class ExcelHelper:
             for col_idx, cell in enumerate(header_row):
                 if cell is None:
                     continue
-                cell_clean = str(cell).strip().lower()
-                if cell_clean in all_variants:
-                    field = all_variants[cell_clean]
-                    if field not in found_columns:
-                        found_columns[field] = col_idx
-                        score += 1
+                cell_clean = normalize_func(cell)
+                if not cell_clean:
+                    continue
+                field = all_variants.get(cell_clean)
+                if field is None:
+                    continue
+                if field not in found_columns:
+                    found_columns[field] = col_idx
+                    score += 1
 
-            if 'name' in found_columns and 'shk' in found_columns:
-                return row_idx, found_columns
-            if 'name' in found_columns and 'count' in found_columns:
-                return row_idx, found_columns
+            for first_field, second_field in early_exit_pairs:
+                if (
+                        first_field in found_columns
+                        and second_field in found_columns
+                ):
+                    return row_idx, found_columns
 
             if score > best_score:
                 best_score = score
                 best_row = row_idx
                 best_columns = found_columns
 
-        if best_row is None or best_score < 2:
+        if best_row is None:
             return None, None
-        if 'name' not in best_columns:
+        if best_score < min_score:
+            if (
+                    allow_single_name
+                    and best_score >= 1
+                    and "name" in best_columns
+            ):
+                return best_row, best_columns
+            return None, None
+        if require_name and "name" not in best_columns:
             return None, None
         return best_row, best_columns
+
+    @staticmethod
+    def find_header_geometric(sheet, max_rows: int = 50,
+                              max_cols: int = 50,
+                              min_headers: int = 2) -> tuple:
+        """Ищет строку заголовков геометрическим проходом 50×50.
+
+        Вход:
+            sheet — лист openpyxl или адаптер XlsReader/CsvReader.
+            max_rows — глубина поиска.
+            max_cols — ширина поиска.
+            min_headers — минимум заголовков с данными ниже.
+
+        Выход:
+            (row_index, headers) — 1-based номер строки и
+            dict {0-based индекс столбца: текст заголовка}.
+            (None, None) — если таблица не найдена.
+
+        Роль:
+            Fallback, когда поиск по известным заголовкам не дал
+            результата. Не знает про УПД: возвращает найденные
+            заголовки как есть. Доменный слой сам сопоставит их
+            с известными полями.
+        """
+        row_limit = min(sheet.max_row, max_rows)
+        col_limit = min(sheet.max_column, max_cols)
+        if row_limit <= 0 or col_limit <= 0:
+            return None, None
+
+        rows = []
+        for row in sheet.iter_rows(
+                min_row=1, max_row=row_limit, values_only=True):
+            rows.append(list(row[:col_limit]))
+
+        for start_row in range(row_limit):
+            for start_col in range(col_limit):
+                if not ExcelHelper._cell_has_value(
+                        rows, start_row, start_col):
+                    continue
+
+                top_row, top_col = ExcelHelper._shift_header_start(
+                    rows, start_row, start_col,
+                )
+                header_row, headers = (
+                    ExcelHelper._collect_geometric_headers(
+                        rows, top_row, top_col,
+                        row_limit, col_limit,
+                    )
+                )
+                if (
+                        header_row is not None
+                        and len(headers) >= min_headers
+                ):
+                    return header_row + 1, headers
+
+        return None, None
+
+    @staticmethod
+    def _cell_has_value(rows, row_index: int,
+                        col_index: int) -> bool:
+        """Проверяет, что ячейка существует и не пуста."""
+        if row_index < 0 or col_index < 0:
+            return False
+        if row_index >= len(rows):
+            return False
+        row = rows[row_index]
+        if col_index >= len(row):
+            return False
+        value = row[col_index]
+        return value is not None and bool(str(value).strip())
+
+    @staticmethod
+    def _shift_header_start(rows, row_index: int,
+                            col_index: int) -> tuple:
+        """Сдвигает стартовую ячейку вверх и влево до края блока."""
+        while True:
+            moved = False
+            if row_index > 0 and ExcelHelper._cell_has_value(
+                    rows, row_index - 1, col_index):
+                row_index -= 1
+                moved = True
+            elif col_index > 0 and ExcelHelper._cell_has_value(
+                    rows, row_index, col_index - 1):
+                col_index -= 1
+                moved = True
+            if not moved:
+                return row_index, col_index
+
+    @staticmethod
+    def _collect_geometric_headers(rows, row_index: int,
+                                   col_index: int,
+                                   row_limit: int,
+                                   col_limit: int) -> tuple:
+        """Собирает заголовки вправо, пока не кончится блок."""
+        headers = {}
+        current_col = col_index
+        while current_col < col_limit:
+            if not ExcelHelper._cell_has_value(
+                    rows, row_index, current_col):
+                break
+            if ExcelHelper._has_data_below(
+                    rows, row_index, current_col, row_limit):
+                headers[current_col] = str(
+                    rows[row_index][current_col]
+                ).strip()
+            current_col += 1
+        if not headers:
+            return None, {}
+        return row_index, headers
+
+    @staticmethod
+    def _has_data_below(rows, row_index: int,
+                        col_index: int, row_limit: int) -> bool:
+        """Проверяет, есть ли непустые данные ниже заголовка."""
+        for check_row in range(row_index + 1, row_limit):
+            if ExcelHelper._cell_has_value(
+                    rows, check_row, col_index):
+                return True
+        return False
 
     @staticmethod
     def find_seller_by_sheet_name(wb, sellers, sheet_name):

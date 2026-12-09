@@ -163,6 +163,78 @@ class ColorCalculator:
         return (r, g, b, a)
 
     @staticmethod
+    def average(color) -> Optional[float]:
+        """Возвращает среднее по трём каналам.
+
+        Вход:
+            color — кортеж/список/строка.
+
+        Выход:
+            float или None, если цвет невалиден.
+
+        Роль:
+            Единая точка расчёта avg для text_for, item_text_for,
+            element_bg_for и error_color.
+        """
+        rgba = ColorCalculator.to_rgba(color)
+        if rgba is None:
+            return None
+        r, g, b, _ = rgba
+        return (r + g + b) / 3
+
+    @staticmethod
+    def is_dark(color, threshold=127) -> tuple[bool, Optional[float]]:
+        """Сравнивает среднее с порогом.
+
+        Вход:
+            color — кортеж/список/строка.
+            threshold — порог, по умолчанию 127.
+
+        Выход:
+            (avg < threshold, avg). Второе — None, если цвет
+            невалиден.
+
+        Роль:
+            Единая точка сравнения «тёмный/светлый». Первое
+            значение — True для тёмного фона.
+        """
+        avg = ColorCalculator.average(color)
+        if avg is None:
+            return False, None
+        return avg < threshold, avg
+
+    @staticmethod
+    def _adjust_channels(bg_color, r_fn, g_fn, b_fn, alpha=None):
+        """Применяет функции к каналам независимо.
+
+        Вход:
+            bg_color — кортеж/строка/None.
+            r_fn, g_fn, b_fn — Callable[[int, int], int];
+                принимают (channel, avg), возвращают новое
+                значение канала.
+            alpha — float | None. Если задан — переопределяет
+                альфу.
+
+        Выход:
+            Кортеж (r, g, b) или (r, g, b, a) через pack_rgba.
+            None — если bg_color невалиден.
+
+        Роль:
+            Базовый расчёт для _adjust и element_bg_for, где
+            делители по каналам разные.
+        """
+        rgba = ColorCalculator.to_rgba(bg_color)
+        if rgba is None:
+            return None
+        r, g, b, a = rgba
+        avg = (r + g + b) // 3
+        new_r = ColorCalculator.clamp(r_fn(r, avg))
+        new_g = ColorCalculator.clamp(g_fn(g, avg))
+        new_b = ColorCalculator.clamp(b_fn(b, avg))
+        final_a = alpha if alpha is not None else a
+        return ColorCalculator.pack_rgba(new_r, new_g, new_b, final_a)
+
+    @staticmethod
     def _adjust(bg_color, value_fn, alpha=None):
         """Применяет value_fn к каждому каналу цвета.
 
@@ -188,16 +260,9 @@ class ColorCalculator:
             clamp, pack_rgba. Исключений не бросает: невалидный
             вход → None.
         """
-        rgba = ColorCalculator.to_rgba(bg_color)
-        if rgba is None:
-            return None
-        r, g, b, a = rgba
-        avg = (r + g + b) // 3
-        new_r = ColorCalculator.clamp(value_fn(r, avg))
-        new_g = ColorCalculator.clamp(value_fn(g, avg))
-        new_b = ColorCalculator.clamp(value_fn(b, avg))
-        final_a = alpha if alpha is not None else a
-        return ColorCalculator.pack_rgba(new_r, new_g, new_b, final_a)
+        return ColorCalculator._adjust_channels(
+            bg_color, value_fn, value_fn, value_fn, alpha,
+        )
 
     @staticmethod
     def hover(bg_color) -> str:
@@ -260,6 +325,48 @@ class ColorCalculator:
         return ColorCalculator.to_str(adjusted)
 
     @staticmethod
+    def _text_color(bg_color, dark_factor: int,
+                    light_factor: int) -> str:
+        """Собирает контрастный текст по средней яркости.
+
+        Вход:
+            bg_color — фон.
+            dark_factor — множитель для тёмного фона.
+            light_factor — множитель для светлого фона.
+
+        Выход:
+            CSS-строка цвета текста или "#ffffff".
+
+        Роль:
+            Общая формула text_for и item_text_for.
+        """
+        rgba = ColorCalculator.to_rgba(bg_color)
+        if rgba is None:
+            return "#ffffff"
+
+        r, g, b, _ = rgba
+        dark, _avg = ColorCalculator.is_dark((r, g, b))
+        if dark:
+            edge = 255
+            factor = dark_factor
+        else:
+            edge = 0
+            factor = light_factor
+
+        text = (
+            ColorCalculator.clamp(
+                int(r + (r + edge) * factor // 200)
+            ),
+            ColorCalculator.clamp(
+                int(g + (g + edge) * factor // 200)
+            ),
+            ColorCalculator.clamp(
+                int(b + (b + edge) * factor // 200)
+            ),
+        )
+        return ColorCalculator.to_str(text)
+
+    @staticmethod
     def text_for(bg_color, forced=None) -> str:
         """Определяет контрастный цвет текста для фона.
 
@@ -277,26 +384,7 @@ class ColorCalculator:
         """
         if forced is not None:
             return forced
-
-        rgba = ColorCalculator.to_rgba(bg_color)
-        if rgba is None:
-            return "#ffffff"
-
-        r, g, b, _ = rgba
-        avg = (r + g + b) // 3
-        if avg < 127:
-            edge = 255
-            factor = 80
-        else:
-            edge = 0
-            factor = -140
-        text = (
-            ColorCalculator.clamp(int(r + (r + edge) * factor // 200)),
-            ColorCalculator.clamp(int(g + (g + edge) * factor // 200)),
-            ColorCalculator.clamp(int(b + (b + edge) * factor // 200))
-        )
-
-        return ColorCalculator.to_str(tuple(text))
+        return ColorCalculator._text_color(bg_color, 80, -140)
 
     @staticmethod
     def item_text_for(bg_color, extra_contrast=0) -> str:
@@ -323,25 +411,10 @@ class ColorCalculator:
 
         REPLACE: новый метод — расширение API для apply_combo_box.
         """
-        rgba = ColorCalculator.to_rgba(bg_color)
-        if rgba is None:
-            return "#ffffff"
-
-        r, g, b, _ = rgba
-        avg = (r + g + b) // 3
         extra = max(0, int(extra_contrast))
-        if avg < 127:
-            edge = 255
-            factor = 100 + extra
-        else:
-            edge = 0
-            factor = -(100 + extra)
-        text = (
-            ColorCalculator.clamp(r + (r + edge) * factor // 200),
-            ColorCalculator.clamp(g + (g + edge) * factor // 200),
-            ColorCalculator.clamp(b + (b + edge) * factor // 200)
+        return ColorCalculator._text_color(
+            bg_color, 100 + extra, -(100 + extra),
         )
-        return ColorCalculator.to_str(text)
 
     @staticmethod
     def element_bg_for(bg_color, r_div: int = 1, g_div: int = 1,
@@ -372,15 +445,28 @@ class ColorCalculator:
         rgba = ColorCalculator.to_rgba(bg_color)
         if rgba is None:
             return (63, 63, 63, 1.0)
-        r, g, b, a = rgba
-        avg = (r + g + b) // 3
-        edge = 255 if avg < 127 else 0
-        sign = 1 if avg < 127 else -1
 
-        new_r = ColorCalculator.clamp(r + (r + edge) * sign * r_div // divisor)
-        new_g = ColorCalculator.clamp(g + (g + edge) * sign * g_div // divisor)
-        new_b = ColorCalculator.clamp(b + (b + edge) * sign * b_div // divisor)
-        return ColorCalculator.pack_rgba(new_r, new_g, new_b, a)
+        r, g, b, _a = rgba
+        dark, _avg = ColorCalculator.is_dark((r, g, b))
+
+        edge = 255 if dark else 0
+        sign = 1 if dark else -1
+
+        def make_fn(div: int):
+            def fn(channel, avg):
+                return channel + (channel + edge) * sign * div // divisor
+
+            return fn
+
+        adjusted = ColorCalculator._adjust_channels(
+            bg_color,
+            make_fn(r_div),
+            make_fn(g_div),
+            make_fn(b_div),
+        )
+        if adjusted is None:
+            return (63, 63, 63, 1.0)
+        return adjusted
 
     @staticmethod
     def error_color(bg_color):
@@ -393,22 +479,21 @@ class ColorCalculator:
             Кортеж через pack_rgba или None, если вход невалиден.
 
         Роль:
-            Красноватый оттенок от фона для рамки-ошибки:
-                rgba = to_rgba(bg_color);
-                avg = (r + g + b) // 3;
-                new_r = clamp((avg + 10) * 2);
-                new_g = clamp(g // 2);
-                new_b = clamp(b // 2).
+            Красноватый оттенок от фона:
+                avg = (r + g + b) / 3;
+                new_r = clamp(avg * 1.3);
+                new_g = clamp(avg * 0.7);
+                new_b = clamp(avg * 0.7).
             Alpha сохраняется. Применяется в WidgetStyle.apply_checkbox.
         """
         rgba = ColorCalculator.to_rgba(bg_color)
         if rgba is None:
             return None
         r, g, b, a = rgba
-        avg = (r + g + b) // 3
-        new_r = ColorCalculator.clamp((avg + 10) * 2)
-        new_g = ColorCalculator.clamp(g // 2)
-        new_b = ColorCalculator.clamp(b // 2)
+        avg = (r + g + b) / 3
+        new_r = ColorCalculator.clamp(avg * 1.3)
+        new_g = ColorCalculator.clamp(avg * 0.7)
+        new_b = ColorCalculator.clamp(avg * 0.7)
         return ColorCalculator.pack_rgba(new_r, new_g, new_b, a)
 
     @staticmethod

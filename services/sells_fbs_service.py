@@ -37,7 +37,7 @@ from utils.path_manager import PathManager
 from utils.sales_file_generator import (
     SalesFileGenerator, SalesDuplicatesResolver,
 )
-from utils.sales_xml_regenerator import SalesXmlGenerator
+from utils.documents.sales_xml_regenerator import SalesXmlGenerator
 from utils.fbs_buferprices import FbsBufferPrices
 from utils.fbs_bufferkiz import FbsBufferKiz
 from utils.kiz_utils import KizUtils

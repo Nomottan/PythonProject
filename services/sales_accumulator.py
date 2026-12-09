@@ -24,7 +24,7 @@ import traceback
 from pathlib import Path
 from utils.matchers import Matcher
 from utils.context import TaskContext
-from utils.sales_xml_regenerator import SalesXmlGenerator
+from utils.documents.sales_xml_regenerator import SalesXmlGenerator
 from utils.file_helper import FileHelper, FilenameUtils
 from utils.excel_helper import (
     ExcelHelper, WorkbookWriter, WorkbookOpener,

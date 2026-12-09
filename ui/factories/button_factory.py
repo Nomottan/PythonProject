@@ -14,7 +14,9 @@ from typing import Optional, Tuple
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QPushButton
 
-from ui.styles import WidgetStyle, ColorCalculator, IconRenderer
+from ui.styles import (
+    WidgetStyle, ColorCalculator, IconRenderer, WindowStyle,
+)
 from ui.factories.base_factory import BaseWidgetFactory
 
 
@@ -166,7 +168,6 @@ class ButtonFactory:
         """
         if bg_color is None:
             # Берем чистый фон окна (без предварительного осветления)
-            from ui.styles.window import WindowStyle
             parent_bg = WindowStyle.resolve_parent_bg(parent, (63, 63, 63))
 
             # Если фон прозрачный — ставим базовый серый
@@ -238,62 +239,109 @@ class ButtonFactory:
             parent,
             text="",
             bg_color=(255, 255, 255, 0.1),
-            text_color="#ffffff",
+            text_color=(255, 255, 255),
             padding="8px 12px",
             border_radius=10,
-            border="1px solid rgba(255, 255, 255, 0.3)",
+            border=(
+                f"1px solid "
+                f"{ColorCalculator.to_str((255, 255, 255, 0.3))}"
+            ),
             font_size=14,
             font_weight="bold",
             object_name="datetime_btn",
             cursor_shape=Qt.PointingHandCursor,
-            extra_style="""
-                QPushButton#datetime_btn:hover {
-                    background-color: rgba(255, 255, 255, 0.2);
-                }
-            """
+            hover_color=(255, 255, 255, 0.2),
         )
         btn.clicked.connect(callback)
         return btn
 
     @staticmethod
-    def create_buttons_from_config(parent, configs, handlers=None):
+    def create_buttons_from_config(parent, configs, handlers=None,
+                                   defaults: dict | None = None) -> dict:
         """Создаёт набор кнопок по конфигурации.
 
         Вход:
             parent — родительский виджет.
-            configs — список кортежей (attr, text, color
+            configs — список кортежей или словарей.
+                      Кортеж: (attr, text, color
                       [, padding, fixed_size, object_name,
                        cursor_shape, extra_style]).
+                      Словарь: attr, text, bg_color и остальные
+                      параметры create_button.
             handlers — dict {attr: callable | имя_метода}.
+            defaults — общие параметры create_button. Сливаются
+                       с каждым config: config перекрывает defaults.
+                       Ключ attr в defaults запрещён.
 
-        Выход: dict {attr: QPushButton}.
+        Выход:
+            dict {attr: QPushButton}.
 
-        Роль: массовое создание кнопок одной строкой. Атрибут
-              attr устанавливается на parent через setattr.
+        Роль:
+            Массовое создание кнопок одной строкой. Общие настройки
+            задаются в defaults, отличия — в configs. Атрибут attr
+            устанавливается на parent через setattr.
         """
         if handlers is None:
             handlers = {}
+
+        common = dict(defaults or {})
+        if "attr" in common:
+            raise ValueError(
+                "ButtonFactory.create_buttons_from_config: "
+                "defaults не должен содержать attr"
+            )
+
         created = {}
 
         for cfg in configs:
-            attr = cfg[0]
-            text = cfg[1]
-            color = cfg[2]
-            pad = cfg[3] if len(cfg) > 3 else "8px 16px"
-            size = cfg[4] if len(cfg) > 4 else None
-            obj_name = cfg[5] if len(cfg) > 5 else None
-            cursor = cfg[6] if len(cfg) > 6 else None
-            extra = cfg[7] if len(cfg) > 7 else ""
+            if isinstance(cfg, (tuple, list)):
+                config = {
+                    "attr": cfg[0],
+                    "text": cfg[1],
+                    "bg_color": cfg[2],
+                    "padding": cfg[3] if len(cfg) > 3 else "8px 16px",
+                    "fixed_size": cfg[4] if len(cfg) > 4 else None,
+                    "object_name": cfg[5] if len(cfg) > 5 else None,
+                    "cursor_shape": cfg[6] if len(cfg) > 6 else None,
+                    "extra_style": cfg[7] if len(cfg) > 7 else "",
+                }
+            else:
+                config = dict(cfg)
+
+            merged = {**common, **config}
+            attr = (merged.get("attr") or "").strip()
+            if not attr:
+                raise ValueError(
+                    "ButtonFactory.create_buttons_from_config: "
+                    "в конфиге отсутствует attr"
+                )
 
             btn = ButtonFactory.create_button(
                 parent,
-                text=text,
-                bg_color=color,
-                padding=pad,
-                fixed_size=size,
-                object_name=obj_name,
-                cursor_shape=cursor,
-                extra_style=extra
+                text=merged.get("text", ""),
+                bg_color=merged.get("bg_color"),
+                text_color=merged.get("text_color"),
+                padding=merged.get("padding", "8px 16px"),
+                fixed_size=merged.get("fixed_size"),
+                alignment=merged.get("alignment"),
+                object_name=merged.get("object_name"),
+                cursor_shape=merged.get("cursor_shape"),
+                border_radius=merged.get("border_radius", 5),
+                border=merged.get("border", "none"),
+                font_size=merged.get("font_size"),
+                font_family=merged.get("font_family"),
+                font_weight=merged.get("font_weight"),
+                extra_style=merged.get("extra_style", ""),
+                checkable=merged.get("checkable", False),
+                checked=merged.get("checked", False),
+                tooltip=merged.get("tooltip"),
+                min_size=merged.get("min_size"),
+                max_size=merged.get("max_size"),
+                hover_color=merged.get("hover_color"),
+                pressed_color=merged.get("pressed_color"),
+                disabled_color=merged.get("disabled_color"),
+                bg_modifier=merged.get("bg_modifier"),
+                icon_type=merged.get("icon_type"),
             )
 
             handler = handlers.get(attr)
@@ -311,7 +359,7 @@ class ButtonFactory:
     @staticmethod
     def create_add_button(parent, callback, size=(40, 40),
                           bg_color=(255, 255, 255, 0.15),
-                          border="1px solid rgba(255, 255, 255, 0.3)",
+                          border=None,
                           font_size=18,
                           hover_color=(255, 255, 255, 0.3)):
         """Создаёт круглую кнопку добавления «+».
@@ -331,6 +379,11 @@ class ButtonFactory:
               задаётся через extra_style — для полупрозрачного
               белого авто-расчёт не подходит.
         """
+        if border is None:
+            border = (
+                f"1px solid "
+                f"{ColorCalculator.to_str((255, 255, 255, 0.3))}"
+            )
         btn = ButtonFactory.create_button(
             parent,
             text="",

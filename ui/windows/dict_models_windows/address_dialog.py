@@ -42,7 +42,7 @@ class AddressDialog(BaseEditDialog):
 
         super().__init__(
             parent=parent, title=title, bg_color=bg_color,
-            width=420, height=500, ok_cancel=False, modal=True,
+            width=420, height=530, ok_cancel=False, modal=True,
             log_manager_v2=log_manager_v2,
         )
         self._populate_from_model()
@@ -63,7 +63,8 @@ class AddressDialog(BaseEditDialog):
                     fixed_width=110, alignment=Qt.AlignRight | Qt.AlignVCenter,
                 ),
                 widget,
-                alignment=Qt.AlignLeft | Qt.AlignVCenter, spacing=6,
+                element_alignment=Qt.AlignVCenter,
+                spacing=6,
             )
             layout.addWidget(row)
 
@@ -111,8 +112,11 @@ class AddressDialog(BaseEditDialog):
         region_label.setToolTip("Открыть файл справочника регионов")
 
         region_row = LayoutFactory.create_row(
-            self, region_label, self.region_dropdown,
-            alignment=Qt.AlignLeft | Qt.AlignVCenter, spacing=6,
+            self,
+            region_label,
+            self.region_dropdown,
+            element_alignment=Qt.AlignVCenter,
+            spacing=6,
         )
         layout.addWidget(region_row)
 
@@ -130,6 +134,11 @@ class AddressDialog(BaseEditDialog):
 
         self.building_edit = InputWidgetFactory.create_line_edit(self, bg_color=element_bg)
         add_row("Корпус", self.building_edit)
+
+        self.apartment_edit = InputWidgetFactory.create_line_edit(
+            self, bg_color=element_bg
+        )
+        add_row("Квартира", self.apartment_edit)
 
         save_btn = ButtonFactory.create_button(
             self, "Сохранить", bg_color=(70, 120, 90)
@@ -151,6 +160,7 @@ class AddressDialog(BaseEditDialog):
         self.street_edit.setText(self._model.street)
         self.house_edit.setText(self._model.house)
         self.building_edit.setText(self._model.building)
+        self.apartment_edit.setText(self._model.apartment)
 
     def _on_code_finished(self) -> None:
         """Обработчик завершения ввода кода региона."""
@@ -216,6 +226,7 @@ class AddressDialog(BaseEditDialog):
         self._model.street = self.street_edit.text().strip()
         self._model.house = self.house_edit.text().strip()
         self._model.building = self.building_edit.text().strip()
+        self._model.apartment = self.apartment_edit.text().strip()
         return self._model
 
     def _validate(self) -> bool:
@@ -229,6 +240,7 @@ class AddressDialog(BaseEditDialog):
             street=self.street_edit.text().strip(),
             house=self.house_edit.text().strip(),
             building=self.building_edit.text().strip(),
+            apartment=self.apartment_edit.text().strip(),
         )
 
         errors = CPValid.validate_address(tmp)

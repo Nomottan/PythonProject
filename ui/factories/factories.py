@@ -1,8 +1,7 @@
 """
-Шим обратной совместимости для ui.factories.
+Публичный API ui.factories.
 
-Реэкспортирует публичный API из специализированных модулей, чтобы
-сохранить существующие импорты:
+Реэкспортирует фабрики из специализированных модулей:
 
     from ui.factories.factories import ButtonFactory, WindowFactory
 
@@ -30,7 +29,7 @@ from .element_factory import StatusLabel, LabelFactory
 from .widget_factory import (
     ListWidgetFactory, TableWidgetFactory, StatusLogFactory,
 )
-from .layout_factory import LayoutFactory
+from .layout_factory import LayoutEdge, LayoutFactory
 from .window_block_factory import WindowBlockFactory
 from .infrastructure_factory import ThreadFactory, FileDialogFactory
 from .window_factories import WindowFactory, ExtendedWindowFactory
@@ -59,6 +58,7 @@ __all__ = [
     # Списки, таблицы, лог
     "ListWidgetFactory", "TableWidgetFactory", "StatusLogFactory",
     # Компоновки
+    "LayoutEdge",
     "LayoutFactory",
     "WindowBlockFactory",
     # Инфраструктура

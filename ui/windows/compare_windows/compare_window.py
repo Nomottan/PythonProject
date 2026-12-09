@@ -223,8 +223,10 @@ class CompareWindow(BaseServiceWindow):
             },
             "body": {
                 "type": "row",
-                "stretch_factors": [0, 0],
-                "alignment": Qt.AlignTop,
+                "settings": {
+                    "element_alignment": Qt.AlignTop,
+                    "stretches": {0: 1},
+                },
                 "items": [
                     {
                         "type": "stack",
@@ -258,7 +260,9 @@ class CompareWindow(BaseServiceWindow):
 
         # Кнопка «Сохранённые сопоставления» — перед status_log.
         mappings_row = LayoutFactory.create_row(
-            self, self.btn_mappings, alignment=Qt.AlignCenter,
+            self,
+            self.btn_mappings,
+            stretches={0: 1},
         )
         page.insertWidget(page.count() - 1, mappings_row)
 

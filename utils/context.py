@@ -22,7 +22,7 @@
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Optional
+from typing import ClassVar, Optional
 
 from utils.path_manager import PathManager
 
@@ -59,7 +59,9 @@ class TaskContext:
 
     # Допустимые имена подпапок. Всё, чего нет в множестве,
     # игнорируется — защита от опечаток в subfolders.
-    ALL_SUBFOLDERS = {"Логи", "Отчёты", "Продажи", "Обработка"}
+    ALL_SUBFOLDERS: ClassVar[set[str]] = {
+        "Логи", "Отчёты", "Продажи", "Обработка",
+    }
 
     target_dir: str
     subfolder_template: str

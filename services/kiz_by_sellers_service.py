@@ -22,7 +22,6 @@ from utils.excel_helper import WorkbookOpener
 from utils.text_utils import TextUtils
 from utils.kiz_utils import KizUtils
 from utils.parsers import PreFinalRow
-from utils.sales_xml_regenerator import SalesXmlGenerator
 from utils.file_helper import FilenameUtils
 from utils.sales_file_generator import SalesFileGenerator
 
@@ -54,7 +53,7 @@ class KizBySellersService:
         self._sellers = sellers
 
     def distribute(self, target_dir: str, source_file: str,
-                   seller, signers=None) -> dict:
+                   seller) -> dict:
         """Распределяет BestMark-файл по продавцам-владельцам.
 
         Вход:
@@ -62,7 +61,6 @@ class KizBySellersService:
             source_file — путь к исходному BestMark-файлу.
             seller — продавец-получатель (владелец продаж).
                      Должен иметь заполненный inn.
-            signers — список Signer для XML. None или пусто →
                       XML не создаются.
 
         Выход:
@@ -104,8 +102,9 @@ class KizBySellersService:
             f"seller={seller.name}"
         )
         logger.debug(
-            f"KizBySellersService.distribute: ctx.sales_dir="
-            f"{ctx.sales_dir}"
+            f"KizBySellersService.distribute: "
+            f"target_dir={target_dir}, "
+            f"sellers={len(self._sellers)}"
         )
         logger.status("Распределение КИЗов начато")
         logger.report("=== РАСПРЕДЕЛЕНИЕ КИЗОВ ===")
@@ -131,6 +130,9 @@ class KizBySellersService:
             ctx.date_str,
         )
         copy_path = ctx.reports_dir / copy_name
+        logger.debug(
+            f"Копирование исходника: {source_file} -> {copy_path}"
+        )
         copy_result = FileHelper.copy_file_with_log(
             source_file, copy_path, logger,
             description="исходный BestMark-файл", overwrite=True,
@@ -144,7 +146,9 @@ class KizBySellersService:
             return {"status": "error", "error": "copy_failed"}
 
         logger.status(f"Чтение файла {Path(source_file).name}")
+        logger.debug(f"Копия создана: {copy_path}")
 
+        logger.debug(f"Открытие файла: {copy_path}")
         wb = WorkbookOpener.open(
             copy_path, logger=logger,
             description="BestMark-файл", read_only=True,
@@ -155,7 +159,10 @@ class KizBySellersService:
                 can_influence=False,
             )
             return {"status": "error", "error": "open_failed"}
-
+        logger.debug(
+            f"Файл открыт: {copy_path.name}, "
+            f"лист={wb.active.title}, max_row={wb.active.max_row}"
+        )
         logger.report(f"Найден лист: {wb.active.title}")
         sales_gen = SalesFileGenerator(ctx.sales_dir, logger=logger)
         rows_read = 0
@@ -236,23 +243,26 @@ class KizBySellersService:
                     )
                     continue
 
-                if owner_seller.name == seller.name:
-                    processing_logger.report(
-                        f"{storage_list[0]} | владелец: "
-                        f"{prefinal.owner_company!r} | пропуск: "
-                        f"владелец = получатель"
+                is_own = owner_seller.name == seller.name
+                if is_own:
+                    logger.debug(
+                        f"Строка {row_idx}: свой КИЗ "
+                        f"{storage_list[0]} — файл возврата"
                     )
-                    skipped += 1
-                    skip_reasons["own_kiz"] = (
-                        skip_reasons.get("own_kiz", 0) + 1
+                else:
+                    logger.debug(
+                        f"Строка {row_idx}: продажа от "
+                        f"{owner_seller.name!r} к {seller.name!r}"
                     )
-                    continue
 
                 try:
                     file_path = sales_gen.add_sale_row(
                         from_seller_name=owner_seller.name,
                         to_seller_name=seller.name,
                         to_seller_inn=seller.inn,
+                        from_seller_tax=getattr(
+                            owner_seller, "tax", 5,
+                        ),
                         product_name=prefinal.product_name,
                         raw_kiz=prefinal.kiz,
                     )
@@ -275,7 +285,20 @@ class KizBySellersService:
                         skip_reasons.get("write_error", 0) + 1
                     )
                     continue
-
+                except Exception as e:
+                    logger.critical(
+                        f"Строка {row_idx}: неожиданная ошибка "
+                        f"add_sale_row: {e}",
+                        can_influence=False,
+                    )
+                    skipped += 1
+                    skip_reasons["unexpected_error"] = (
+                            skip_reasons.get("unexpected_error", 0) + 1
+                    )
+                    continue
+                logger.debug(
+                    f"Строка {row_idx}: записано в {file_path.name}"
+                )
                 kiz_written += len(storage_list)
                 for kiz in storage_list:
                     processing_logger.report(
@@ -308,14 +331,15 @@ class KizBySellersService:
         logger.info("\n".join(lines))
 
         # ---- XML-филлеры по готовым файлам продаж ----
-        logger.status("Формирование XML по файлам продаж")
-        logger.report("=== XML ПО ФАЙЛАМ ПРОДАЖ ===")
-        SalesXmlGenerator.regenerate(
-            ctx.sales_dir, self._sellers, signers, logger,
-        )
 
         logger.status("Распределение КИЗов завершено")
         logger.report("\n=== РАСПРЕДЕЛЕНИЕ ЗАВЕРШЕНО ===")
+        logger.debug(
+            f"Итог: rows_read={rows_read}, "
+            f"kiz_written={kiz_written}, "
+            f"files_created={len(created)}, "
+            f"skipped={skipped}"
+        )
         logger.debug("KizBySellersService.distribute: выход")
 
         return {

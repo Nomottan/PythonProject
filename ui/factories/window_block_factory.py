@@ -44,8 +44,11 @@ class WindowBlockFactory:
         Вход:
             parent — родитель.
             rows — список словарей:
-                   {"widgets": [...], "stretch_factors": [...],
-                    "alignment": ..., "spacing": ...}.
+                   {"widgets": [...],
+                    "stretches": {...},
+                    "element_stretches": {...},
+                    "element_alignment": ...,
+                    "spacing": ...}.
         Выход: QWidget или None, если rows пуст.
         """
         if not rows:
@@ -59,13 +62,14 @@ class WindowBlockFactory:
             widgets = row.get("widgets") or []
             if not widgets:
                 continue
-            stretch_factors = row.get("stretch_factors")
-            alignment = row.get("alignment", Qt.AlignCenter)
-            spacing = row.get("spacing", 10)
+            row_spacing = row.get("spacing", 10)
             row_widget = LayoutFactory.create_row(
-                container, *widgets,
-                stretch_factors=stretch_factors,
-                alignment=alignment, spacing=spacing
+                container,
+                *widgets,
+                stretches=row.get("stretches"),
+                element_stretches=row.get("element_stretches"),
+                element_alignment=row.get("element_alignment"),
+                spacing=row_spacing,
             )
             vbox.addWidget(row_widget)
         return container
@@ -146,74 +150,82 @@ class WindowBlockFactory:
 
     @staticmethod
     def build_layout(parent, config: dict) -> QWidget | None:
-        """Рекурсивно собирает макет по декларативному словарю.
+        """Создаёт виджет по декларативному описанию.
 
         Вход:
             parent — родительский виджет.
-            config — словарь с описанием макета. Ключ "type" задаёт
-                     тип узла:
-                     - "header": {"rows": [...]}
-                     - "stack": {"items": [...], "alignment": ..., "spacing": ...}
-                     - "row": {"items": [...], "stretch_factors": [...], "alignment": ...}
-                     - "box": {"header": {...}, "body": {...}, "footer": {...}}
-        Выход: QWidget или None.
+            config — словарь:
+                     - "header": {"rows": [...], "settings": {...}}
+                     - "stack": {"items": [...], "settings": {...}}
+                     - "row": {"items": [...], "settings": {...}}
+                     - "box": {"header": ..., "body": ..., "footer": ...,
+                               "settings": {...}}
+                     - QWidget/QLayoutItem — возвращается как есть.
+        Выход: QWidget, QLayoutItem или None.
+
+        Роль:
+            Рекурсивный сборщик блоков. Для строк делегирует
+            LayoutFactory.create_row.
         """
         if not config:
             return None
 
-            # Если это уже готовый виджет или QLayoutItem — возвращаем как есть
+        # Если это уже готовый виджет или QLayoutItem — возвращаем как есть
         if not isinstance(config, dict):
             return config
 
         node_type = config.get("type")
-        # Извлекаем настройки из отдельного блока или используем пустой словарь
         settings = config.get("settings") or {}
 
-        if node_type == "header":
-            return WindowBlockFactory.create_header_block(
-                parent,
-                rows=config.get("rows", []),
-                spacing=settings.get("spacing", 8),
-                margins=settings.get("margins", (0, 0, 0, 0))
-            )
+        match node_type:
+            case "header":
+                return WindowBlockFactory.create_header_block(
+                    parent,
+                    rows=config.get("rows", []),
+                    spacing=settings.get("spacing", 8),
+                    margins=settings.get("margins", (0, 0, 0, 0)),
+                )
 
-        elif node_type == "stack":
-            return WindowBlockFactory.create_field_stack(
-                parent,
-                items=config.get("items", []),
-                alignment=settings.get("alignment", Qt.AlignTop),
-                spacing=settings.get("spacing", 6),
-                width=settings.get("width"),
-            )
+            case "stack":
+                return WindowBlockFactory.create_field_stack(
+                    parent,
+                    items=config.get("items", []),
+                    alignment=settings.get("alignment", Qt.AlignTop),
+                    spacing=settings.get("spacing", 6),
+                    width=settings.get("width"),
+                )
 
-        elif node_type == "row":
-            children = [
-                WindowBlockFactory.build_layout(parent, child)
-                for child in config.get("items", [])
-            ]
-            children = [c for c in children if c is not None]
-            return LayoutFactory.create_row(
-                parent,
-                *children,
-                stretch_factors=settings.get("stretch_factors", [0] * len(children)),
-                alignment=settings.get("alignment", Qt.AlignTop),
-                spacing=settings.get("spacing", 10),
-                add_side_stretches=settings.get("add_side_stretches", True),
-            )
+            case "row":
+                children = [
+                    WindowBlockFactory.build_layout(parent, child)
+                    for child in config.get("items", [])
+                ]
+                children = [c for c in children if c is not None]
+                return LayoutFactory.create_row(
+                    parent,
+                    *children,
+                    stretches=settings.get("stretches"),
+                    element_stretches=settings.get("element_stretches"),
+                    element_alignment=settings.get("element_alignment"),
+                    spacing=settings.get("spacing", 10),
+                )
 
-        elif node_type == "box":
-            header = WindowBlockFactory.build_layout(parent, config.get("header")) if config.get("header") else None
-            body = WindowBlockFactory.build_layout(parent, config.get("body")) if config.get("body") else None
-            footer = WindowBlockFactory.build_layout(parent, config.get("footer")) if config.get("footer") else None
+            case "box":
+                return WindowBlockFactory.create_service_box(
+                    parent,
+                    header_widget=WindowBlockFactory.build_layout(
+                        parent, config.get("header"),
+                    ),
+                    body_widget=WindowBlockFactory.build_layout(
+                        parent, config.get("body"),
+                    ),
+                    footer_widget=WindowBlockFactory.build_layout(
+                        parent, config.get("footer"),
+                    ),
+                    margins=settings.get("margins", (20, 20, 20, 20)),
+                    spacing=settings.get("spacing", 12),
+                    width=settings.get("width"),
+                )
 
-            return WindowBlockFactory.create_service_box(
-                parent,
-                header_widget=header,
-                body_widget=body,
-                footer_widget=footer,
-                margins=settings.get("margins", (20, 20, 20, 20)),
-                spacing=settings.get("spacing", 12),
-                width=settings.get("width"),
-            )
-
-        return None
+            case _:
+                return None

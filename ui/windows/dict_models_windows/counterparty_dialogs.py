@@ -11,6 +11,7 @@ from PySide6.QtCore import Qt
 
 from models.models import Counterparty
 from utils.text_utils import TextUtils
+from utils.parsers import DateParser
 from utils.validations import Validations
 from ui.base.base_edit_dialog import BaseEditDialog
 from ui.windows.dict_models_windows.address_dialog import AddressDialog
@@ -101,37 +102,83 @@ class CounterpartyNameDialog(BaseEditDialog):
                 },
             },
         )
-        self.name_edit = InputWidgetFactory.create_default_line_edit(
-            self, text="",
-        )
-        self.surname_edit = InputWidgetFactory.create_default_line_edit(
-            self, text="",
-        )
-        self.given_name_edit = InputWidgetFactory.create_default_line_edit(
-            self, text="",
-        )
-        self.patronymic_edit = InputWidgetFactory.create_default_line_edit(
-            self, text="",
+        field_labels = LabelFactory.create_labels_from_config(
+            self,
+            defaults={
+                "bg_color": (0, 0, 0, 0),
+                "text_color": None,
+                "fixed_width": 130,
+            },
+            configs=[
+                {"attr": "lbl_company", "text": "Компания:"},
+                {"attr": "lbl_org_type", "text": "Тип организации:"},
+                {"attr": "lbl_name", "text": "Наименование:"},
+                {"attr": "lbl_surname", "text": "Фамилия:"},
+                {"attr": "lbl_given_name", "text": "Имя:"},
+                {"attr": "lbl_patronymic", "text": "Отчество:"},
+            ],
         )
 
-        self.company_row = self._make_row(
-            layout, "Компания:", self.company_edit,
+        rows = LayoutFactory.create_rows(
+            self,
+            rows=[
+                {"attr": "company_row",
+                    "widgets": [
+                        field_labels["lbl_company"],
+                        self.company_edit,
+                    ],
+                },
+                {
+                    "attr": "type_row",
+                    "widgets": [
+                        field_labels["lbl_org_type"],
+                        self.org_type_dropdown,
+                    ],
+                },
+                {
+                    "attr": "name_row",
+                    "widgets": [
+                        field_labels["lbl_name"],
+                        self.name_edit,
+                    ],
+                },
+                {
+                    "attr": "surname_row",
+                    "widgets": [
+                        field_labels["lbl_surname"],
+                        self.surname_edit,
+                    ],
+                },
+                {
+                    "attr": "given_name_row",
+                    "widgets": [
+                        field_labels["lbl_given_name"],
+                        self.given_name_edit,
+                    ],
+                },
+                {
+                    "attr": "patronymic_row",
+                    "widgets": [
+                        field_labels["lbl_patronymic"],
+                        self.patronymic_edit,
+                    ],
+                },
+            ],
+            defaults={
+                "element_alignment": Qt.AlignVCenter,
+            },
+            set_attrs=True,
         )
-        self.type_row = self._make_row(
-            layout, "Тип организации:", self.org_type_dropdown,
-        )
-        self.name_row = self._make_row(
-            layout, "Наименование:", self.name_edit,
-        )
-        self.surname_row = self._make_row(
-            layout, "Фамилия:", self.surname_edit,
-        )
-        self.given_name_row = self._make_row(
-            layout, "Имя:", self.given_name_edit,
-        )
-        self.patronymic_row = self._make_row(
-            layout, "Отчество:", self.patronymic_edit,
-        )
+
+        for attr in (
+                "company_row",
+                "type_row",
+                "name_row",
+                "surname_row",
+                "given_name_row",
+                "patronymic_row",
+        ):
+            layout.addWidget(rows[attr])
 
         self.ok_btn = ButtonFactory.create_button(
             self, "Готово", (70, 120, 90, 0.8), fixed_size=(200, 30),
@@ -159,18 +206,6 @@ class CounterpartyNameDialog(BaseEditDialog):
         ):
             self._tooltip_controller.install(widget)
 
-    def _make_row(self, layout, label_text, widget):
-        """Создаёт строку «лейбл + поле» и добавляет в layout."""
-        label = LabelFactory.create_label(
-            self, label_text, bg_color=(0, 0, 0, 0), text_color=None,
-            fixed_width=130,
-        )
-        row = LayoutFactory.create_row(
-            self, label, widget,
-            alignment=Qt.AlignLeft | Qt.AlignVCenter, spacing=10,
-        )
-        layout.addWidget(row)
-        return row
 
     # ---------- Заполнение из модели ----------
 
@@ -652,25 +687,27 @@ class CounterpartyCompanyDialog(BaseEditDialog):
             self, text=self.counterparty.inn,
         )
 
-        rows = [
-            (
-                LabelFactory.create_label(
-                    self, "Директор:", bg_color=(0, 0, 0, 0),
-                    text_color=None, fixed_width=self.LABEL_WIDTH,
-                ),
-                self.director_edit,
-            ),
-            (
-                LabelFactory.create_label(
-                    self, "ИНН:", bg_color=(0, 0, 0, 0),
-                    text_color=None, fixed_width=self.LABEL_WIDTH,
-                ),
-                self.inn_edit,
-            ),
-        ]
+        field_labels = LabelFactory.create_labels_from_config(
+            self,
+            defaults={
+                "bg_color": (0, 0, 0, 0),
+                "text_color": None,
+                "fixed_width": self.LABEL_WIDTH,
+            },
+            configs=[
+                {"attr": "lbl_director", "text": "Директор:"},
+                {"attr": "lbl_inn", "text": "ИНН:"},
+            ],
+        )
 
         form_container = LayoutFactory.create_form(
-            self, rows=rows, alignment=Qt.AlignLeft, spacing=10,
+            self,
+            rows=[
+                (field_labels["lbl_director"], self.director_edit),
+                (field_labels["lbl_inn"], self.inn_edit),
+            ],
+            alignment=Qt.AlignLeft,
+            spacing=10,
         )
         layout.addWidget(form_container)
 
@@ -765,7 +802,7 @@ class CounterpartyRequisitesDialog(BaseEditDialog):
             b_fn=lambda b: int(b * 1.2),
             alpha=0.95,
         )
-        height = 320 if self.is_ooo else 280
+        height = 320 if self.is_ooo else 310
 
         super().__init__(
             parent=parent, title="Реквизиты",
@@ -793,47 +830,44 @@ class CounterpartyRequisitesDialog(BaseEditDialog):
         self.ogrn_edit = InputWidgetFactory.create_default_line_edit(
             self, text=self.counterparty.ogrn,
         )
+        self.ogrn_date_edit = (
+            InputWidgetFactory.create_default_line_edit(
+                self,
+                text=getattr(self.counterparty, "ogrn_date", ""),
+            )
+        )
+        self.ogrn_date_edit.setPlaceholderText("ДД.ММ.ГГГГ")
+        self.ogrn_date_edit.editingFinished.connect(
+            self._validate_ogrn_date
+        )
         self.oktmo_edit = InputWidgetFactory.create_default_line_edit(
             self, text=self.counterparty.oktmo,
         )
 
         ogrn_label = "ОГРН:" if self.is_ooo else "ОГРНИП:"
+        field_labels = LabelFactory.create_labels_from_config(
+            self,
+            defaults={
+                "bg_color": (0, 0, 0, 0),
+                "text_color": None,
+            },
+            configs=[
+                {"attr": "lbl_phone", "text": "Телефон:"},
+                {"attr": "lbl_mail", "text": "Почта:"},
+                {"attr": "lbl_edo_id", "text": "ЭДО ID:"},
+                {"attr": "lbl_ogrn", "text": ogrn_label},
+                {"attr": "lbl_ogrn_date", "text": "Дата ОГРН:"},
+                {"attr": "lbl_oktmo", "text": "ОКТМО:"},
+            ],
+        )
+
         rows = [
-            (
-                LabelFactory.create_label(
-                    self, "Телефон:", bg_color=(0, 0, 0, 0),
-                    text_color=None,
-                ),
-                self.phone_edit,
-            ),
-            (
-                LabelFactory.create_label(
-                    self, "Почта:", bg_color=(0, 0, 0, 0),
-                    text_color=None,
-                ),
-                self.mail_edit,
-            ),
-            (
-                LabelFactory.create_label(
-                    self, "ЭДО ID:", bg_color=(0, 0, 0, 0),
-                    text_color=None,
-                ),
-                self.edo_id_edit,
-            ),
-            (
-                LabelFactory.create_label(
-                    self, ogrn_label, bg_color=(0, 0, 0, 0),
-                    text_color=None,
-                ),
-                self.ogrn_edit,
-            ),
-            (
-                LabelFactory.create_label(
-                    self, "ОКТМО:", bg_color=(0, 0, 0, 0),
-                    text_color=None,
-                ),
-                self.oktmo_edit,
-            ),
+            (field_labels["lbl_phone"], self.phone_edit),
+            (field_labels["lbl_mail"], self.mail_edit),
+            (field_labels["lbl_edo_id"], self.edo_id_edit),
+            (field_labels["lbl_ogrn"], self.ogrn_edit),
+            (field_labels["lbl_ogrn_date"], self.ogrn_date_edit),
+            (field_labels["lbl_oktmo"], self.oktmo_edit),
         ]
 
         self.kpp_edit = None
@@ -841,13 +875,13 @@ class CounterpartyRequisitesDialog(BaseEditDialog):
             self.kpp_edit = InputWidgetFactory.create_default_line_edit(
                 self, text=self.counterparty.kpp,
             )
-            rows.append((
-                LabelFactory.create_label(
-                    self, "КПП:", bg_color=(0, 0, 0, 0),
-                    text_color=None,
-                ),
-                self.kpp_edit,
-            ))
+            kpp_label = LabelFactory.create_label(
+                self,
+                "КПП:",
+                bg_color=(0, 0, 0, 0),
+                text_color=None,
+            )
+            rows.append((kpp_label, self.kpp_edit))
 
         form_container = LayoutFactory.create_form(
             self, rows=rows, alignment=Qt.AlignLeft, spacing=10,
@@ -859,6 +893,30 @@ class CounterpartyRequisitesDialog(BaseEditDialog):
         )
         ok_btn.clicked.connect(self.accept)
         LayoutFactory.add_centered_widget(layout, ok_btn)
+
+    def _validate_ogrn_date(self) -> bool:
+        """Проверяет дату ОГРН/ОГРНИП.
+
+        Вход: нет.
+        Выход: True, если поле пустое или дата в формате
+               ДД.ММ.ГГГГ; иначе False.
+
+        Роль:
+            Дата необязательна, но если заполнена — должна
+            быть реальной датой. Ошибка подсвечивается
+            на поле через InputWidgetFactory.
+        """
+        text = self.ogrn_date_edit.text().strip()
+        if not text:
+            InputWidgetFactory.set_error_state(
+                self.ogrn_date_edit, False,
+            )
+            return True
+        valid = DateParser.parse_dotted(text) is not None
+        InputWidgetFactory.set_error_state(
+            self.ogrn_date_edit, not valid,
+        )
+        return valid
 
     def _collect_result(self) -> Counterparty:
         """Переносит реквизиты, невалидные поля не пишет."""
@@ -881,11 +939,22 @@ class CounterpartyRequisitesDialog(BaseEditDialog):
 
         ogrn = self.ogrn_edit.text().strip()
         ogrn_ok = (
-            (ogrn == "") or (ogrn.isdigit() and len(ogrn) in (13, 15))
+                (ogrn == "") or (ogrn.isdigit() and len(ogrn) in (13, 15))
         )
         InputWidgetFactory.set_error_state(self.ogrn_edit, not ogrn_ok)
         if ogrn_ok:
             self.counterparty.ogrn = ogrn
+
+        ogrn_date = self.ogrn_date_edit.text().strip()
+        ogrn_date_ok = (
+                (ogrn_date == "")
+                or (DateParser.parse_dotted(ogrn_date) is not None)
+        )
+        InputWidgetFactory.set_error_state(
+            self.ogrn_date_edit, not ogrn_date_ok,
+        )
+        if ogrn_date_ok:
+            self.counterparty.ogrn_date = ogrn_date
 
         if self.kpp_edit is not None:
             kpp = self.kpp_edit.text().strip()

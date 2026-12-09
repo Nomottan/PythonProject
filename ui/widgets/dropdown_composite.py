@@ -95,7 +95,6 @@ class DropdownComposite(QWidget):
         "popup_bg_color": None,
         "popup_border": "none",
         "popup_border_radius": 6,
-
         "popup_shadow": False,
         "max_length": None,
         "row_style": "default",
@@ -174,14 +173,14 @@ class DropdownComposite(QWidget):
     def _build_trigger(self) -> None:
         """Собирает кнопку-триггер (стандартную или кастомную)."""
         trigger_widgets = []
-        stretch_factors = []
+        element_stretch_values = []
 
         if self.settings["trigger_items"] is not None:
             for item in self.settings["trigger_items"]:
                 match item:
                     case {"widget": w}:
                         trigger_widgets.append(w)
-                        stretch_factors.append(0)
+                        element_stretch_values.append(0)
                     case {"label": text}:
                         lbl = LabelFactory.create_label(
                             None, text,
@@ -189,16 +188,16 @@ class DropdownComposite(QWidget):
                             text_color=ColorCalculator.text_for(self._popup_bg),
                         )
                         trigger_widgets.append(lbl)
-                        stretch_factors.append(1)
+                        element_stretch_values.append(1)
                     case {"button": btn_text, **kw}:
                         btn = ButtonFactory.create_button(None, btn_text, bg_color=self._popup_bg)
                         trigger_widgets.append(btn)
-                        stretch_factors.append(0)
+                        element_stretch_values.append(0)
                     case {"spacer": True}:
                         trigger_widgets.append(
                             QSpacerItem(0, 0, QSizePolicy.Expanding, QSizePolicy.Minimum)
                         )
-                        stretch_factors.append(0)
+                        element_stretch_values.append(0)
         else:
             if self.settings.get("editable", False):
                 _trigger_text_color = ColorCalculator.text_for(self._popup_bg)
@@ -232,7 +231,7 @@ class DropdownComposite(QWidget):
                 )
                 self._text_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             trigger_widgets.append(self._text_label)
-            stretch_factors.append(1)
+            element_stretch_values.append(1)
 
         arrow_bg = ColorCalculator.element_bg_for(self._popup_bg)
         self._arrow_btn = ButtonFactory.create_button(
@@ -244,14 +243,18 @@ class DropdownComposite(QWidget):
 
         if self.settings.get("arrow_position") == "left":
             trigger_widgets.insert(0, self._arrow_btn)
-            stretch_factors.insert(0, 0)
+            element_stretch_values.append(0)
         else:
             trigger_widgets.append(self._arrow_btn)
-            stretch_factors.append(0)
+            element_stretch_values.append(0)
 
         self._trigger = LayoutFactory.create_row(
             self, *trigger_widgets, spacing=4, margins=(8, 4, 4, 4),
-            stretch_factors=stretch_factors
+            element_stretches={
+                index: value
+                for index, value in enumerate(element_stretch_values)
+                if value
+            }
         )
         self._trigger.setObjectName(f"dropdown_trigger_{id(self)}")
         WidgetStyle.apply_panel(
