@@ -80,6 +80,19 @@ class TooltipController(QObject):
         else:
             self._texts.pop(widget, None)
 
+    def set_bg_color(self, bg_color) -> None:
+        """Меняет фон подсказки.
+
+        Вход:
+            bg_color — новый фон.
+
+        Роль:
+            Если подсказка уже показана, она скрывается.
+            Следующий показ создаст tooltip с новым фоном.
+        """
+        self._bg_color = bg_color
+        self.hide()
+
     def clear(self) -> None:
         """Скрывает активный tooltip и очищает все тексты."""
         self.hide()

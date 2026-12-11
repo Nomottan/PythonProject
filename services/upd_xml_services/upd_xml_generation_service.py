@@ -40,7 +40,9 @@ class UpdGenerationRequest:
         number — номер документа.
         date — дата документа в формате ДД.ММ.ГГГГ.
         naim_dok_opr — НаимДокОпр.
-        dop_sv_fhzh1_code — код СпОбстФДОП.
+        dop_sv_fhzh1_code — код специальных обстоятельств
+                            по функции: СпОбстФСЧФ,
+                            СпОбстФСЧФДОП или СпОбстФДОП.
         proof_name, proof_number, proof_date — документ об отгрузке.
         require_seller_gln — оставлять GLN у продавца.
         is_correction — True, если это исправление.
@@ -224,7 +226,7 @@ class UpdXmlGenerationService:
             case "СЧФ":
                 include_transfer = False
                 include_naim_dok_opr = False
-                dop_sv_fhzh1_code = ""
+                dop_sv_fhzh1_code = request.dop_sv_fhzh1_code
             case "СЧФДОП" | "ДОП":
                 include_transfer = True
                 include_naim_dok_opr = True
@@ -442,7 +444,12 @@ class UpdXmlGenerationService:
             request: UpdGenerationRequest,
             logger=None,
     ) -> Optional[ShipmentProof]:
-        """Собирает документ об отгрузке для СЧФДОП/ДОП."""
+        """Собирает документ об отгрузке.
+
+        Для СЧФ блок обязателен, кроме СпОбстФСЧФ=2.
+        Для СЧФДОП/ДОП блок разрешён и используется
+        по данным request.
+        """
         if logger is not None:
             logger.debug(
                 "UpdXmlGenerationService._build_shipment_proof: "
@@ -452,24 +459,14 @@ class UpdXmlGenerationService:
                 f"date={request.proof_date!r}"
             )
 
-        match request.function:
-            case "СЧФ":
-                result = None
-            case "СЧФДОП" | "ДОП":
-                if not (request.proof_name or "").strip():
-                    result = None
-                else:
-                    result = ShipmentProof(
-                        name=request.proof_name.strip(),
-                        number=(
-                                request.proof_number or ""
-                        ).strip(),
-                        date=(
-                                request.proof_date or ""
-                        ).strip(),
-                    )
-            case _:
-                result = None
+        if not (request.proof_name or "").strip():
+            result = None
+        else:
+            result = ShipmentProof(
+                name=request.proof_name.strip(),
+                number=(request.proof_number or "").strip(),
+                date=(request.proof_date or "").strip(),
+            )
 
         if logger is not None:
             logger.debug(

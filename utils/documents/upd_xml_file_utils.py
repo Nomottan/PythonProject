@@ -17,7 +17,7 @@
 """
 
 import re
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 
 from models.upd_xml_file_models import FileProcessItem, FileProcessResult
@@ -311,27 +311,92 @@ class UpdXmlFileUtils:
             if not text:
                 return None
             return Decimal(text)
-        except Exception:
+        except (InvalidOperation, ValueError, TypeError):
             return None
 
     @classmethod
     def resolve_group_price(cls, group_rows, columns: dict,
                             manual_price=None,
-                            use_price_fallback: bool = True
-                            ) -> Decimal:
-        """Определяет цену группы."""
+                            use_price_fallback: bool = True,
+                            item_name: str = "",
+                            logger=None) -> Decimal:
+        """Определяет цену группы.
+
+        Пустая ручная цена и 0 означают «не задано»:
+        сначала читается цена из файла, затем fallback.
+        Нечисловая или отрицательная ручная цена — ValueError.
+        """
+        if logger is not None:
+            logger.debug(
+                "UpdXmlFileUtils.resolve_group_price: вход "
+                f"item={item_name!r}, "
+                f"manual_price={manual_price!r}, "
+                f"use_price_fallback={use_price_fallback}"
+            )
+
         if manual_price is not None:
-            return Decimal(manual_price)
+            manual_text = str(manual_price).strip()
+            if manual_text:
+                manual_value = cls.to_decimal(manual_text)
+                if manual_value is None:
+                    raise ValueError(
+                        "Некорректная ручная цена для "
+                        f"«{item_name}»: {manual_price!r}"
+                    )
+                if manual_value < 0:
+                    raise ValueError(
+                        "Ручная цена не может быть отрицательной "
+                        f"для «{item_name}»: {manual_price!r}"
+                    )
+                if manual_value > 0:
+                    if logger is not None:
+                        logger.debug(
+                            "UpdXmlFileUtils.resolve_group_price: "
+                            f"принята ручная цена {manual_value} "
+                            f"для «{item_name}»"
+                        )
+                    return manual_value
+                if logger is not None:
+                    logger.debug(
+                        "UpdXmlFileUtils.resolve_group_price: "
+                        f"ручная цена 0 для «{item_name}», "
+                        "читаю цену из файла"
+                    )
+            elif logger is not None:
+                logger.debug(
+                    "UpdXmlFileUtils.resolve_group_price: "
+                    f"пустая ручная цена для «{item_name}», "
+                    "читаю цену из файла"
+                )
 
         for row in group_rows:
             value = cls.to_decimal(
                 cls.get_cell(row, columns, cls.PRICE)
             )
             if value is not None and value > 0:
+                if logger is not None:
+                    logger.debug(
+                        "UpdXmlFileUtils.resolve_group_price: "
+                        f"цена из файла {value} "
+                        f"для «{item_name}»"
+                    )
                 return value
 
         if use_price_fallback:
-            return Decimal(PriceFallback.resolve(None))
+            fallback = Decimal(PriceFallback.resolve(None))
+            if logger is not None:
+                logger.debug(
+                    "UpdXmlFileUtils.resolve_group_price: "
+                    f"fallback {fallback} для «{item_name}»"
+                )
+            return fallback
+
+        if logger is not None:
+            logger.debug(
+                "UpdXmlFileUtils.resolve_group_price: "
+                f"цена не найдена, fallback отключён, 0 "
+                f"для «{item_name}»"
+            )
         return Decimal("0")
 
     # ---------- Количество ----------
@@ -367,7 +432,8 @@ class UpdXmlFileUtils:
                     vat_rate: Optional[int] = None,
                     manual_articles: Optional[dict] = None,
                     manual_prices: Optional[dict] = None,
-                    use_price_fallback: bool = True) -> list:
+                    use_price_fallback: bool = True,
+                    logger=None) -> list:
         """Собирает позиции из строк файла.
 
         Вход:
@@ -383,6 +449,16 @@ class UpdXmlFileUtils:
         """
         manual_articles = manual_articles or {}
         manual_prices = manual_prices or {}
+
+        if logger is not None:
+            logger.debug(
+                "UpdXmlFileUtils.build_items: вход "
+                f"rows={len(rows)}, "
+                f"columns={sorted(columns)}, "
+                f"manual_articles={len(manual_articles)}, "
+                f"manual_prices={len(manual_prices)}, "
+                f"use_price_fallback={use_price_fallback}"
+            )
 
         groups = {}
         order = []
@@ -404,6 +480,13 @@ class UpdXmlFileUtils:
                 group_rows[0], columns, cls.NAME,
             )
             name = str(raw_name).strip()
+
+            if logger is not None:
+                logger.debug(
+                    "UpdXmlFileUtils.build_items: группа "
+                    f"name={name!r}, "
+                    f"rows={len(group_rows)}"
+                )
 
             kizs = []
             seen_kizs = set()
@@ -430,6 +513,8 @@ class UpdXmlFileUtils:
                 columns=columns,
                 manual_price=manual_prices.get(key),
                 use_price_fallback=use_price_fallback,
+                item_name=name,
+                logger=logger,
             )
 
             items.append(FileProcessItem(
@@ -443,6 +528,11 @@ class UpdXmlFileUtils:
                 article_source=source,
             ))
 
+        if logger is not None:
+            logger.debug(
+                "UpdXmlFileUtils.build_items: выход "
+                f"items={len(items)}"
+            )
         return items
 
     @classmethod

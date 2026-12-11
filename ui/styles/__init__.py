@@ -27,9 +27,11 @@ from .window import WindowStyle
 from .widget_style import WidgetStyle
 from .bg_resolver import BackgroundResolver
 from .adapter import IconAdapter
+from .element_style import ElementStyle
 
 __all__ = [
     "ColorCalculator",
+    "ElementStyle",
     "IconRenderer",
     "SizingCalculator",
     "GeometryCalculator",

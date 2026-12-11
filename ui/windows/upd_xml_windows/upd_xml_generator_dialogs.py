@@ -274,9 +274,21 @@ class UpdXmlGenerationDialog(BaseEditDialog):
     }
 
     FUNCTION_ITEMS = (
-        ("СЧФ — только счёт-фактура", "СЧФ"),
-        ("СЧФДОП — счёт-фактура и документ о передаче", "СЧФДОП"),
-        ("ДОП — документ о передаче", "ДОП"),
+        (
+            "1 — СЧФ",
+            "СЧФ",
+            "СЧФ — счёт-фактура",
+        ),
+        (
+            "2 — СЧФ+УПД",
+            "СЧФДОП",
+            "СЧФДОП — счёт-фактура и документ о передаче",
+        ),
+        (
+            "3 — УПД",
+            "ДОП",
+            "ДОП — документ о передаче",
+        ),
     )
 
     NAIM_DOK_OPR_BY_FUNCTION = {
@@ -443,10 +455,11 @@ class UpdXmlGenerationDialog(BaseEditDialog):
                 },
             },
         )
-        for label, value in self.FUNCTION_ITEMS:
+        for label, value, tooltip in self.FUNCTION_ITEMS:
             self.function_dropdown.add_item({
                 "label": label,
                 "data": value,
+                "tooltip": tooltip,
             })
 
         self.number_edit = InputWidgetFactory.create_default_line_edit(
@@ -756,7 +769,7 @@ class UpdXmlGenerationDialog(BaseEditDialog):
 
         self.naim_row.setVisible(not is_invoice)
         self.dop_row.setVisible(not is_invoice)
-        self.proof_row.setVisible(not is_invoice)
+        self.proof_row.setVisible(True)
         self.basis_row.setVisible(not is_invoice)
 
         if reset_naim:
@@ -895,21 +908,6 @@ class UpdXmlGenerationDialog(BaseEditDialog):
                 errors.append(
                     "Не указано наименование документа"
                 )
-            if self.proof_checkbox.isChecked():
-                if self._proof_doc is None or not self._proof_doc.name.strip():
-                    errors.append(
-                        "Не указано наименование документа об отгрузке"
-                    )
-                elif not self._proof_doc.number.strip():
-                    errors.append(
-                        "Не указан номер документа об отгрузке"
-                    )
-                elif not DateTimeUtils.parse_date_text(
-                        self._proof_doc.date):
-                    errors.append(
-                        "Дата документа об отгрузке не в формате "
-                        "ДД.ММ.ГГГГ"
-                    )
             if self.basis_checkbox.isChecked():
                 if self._basis_doc is None or not self._basis_doc.name.strip():
                     errors.append(
@@ -925,6 +923,22 @@ class UpdXmlGenerationDialog(BaseEditDialog):
                         "Дата документа основания не в формате "
                         "ДД.ММ.ГГГГ"
                     )
+
+        if self.proof_checkbox.isChecked():
+            if self._proof_doc is None or not self._proof_doc.name.strip():
+                errors.append(
+                    "Не указано наименование документа об отгрузке"
+                )
+            elif not self._proof_doc.number.strip():
+                errors.append(
+                    "Не указан номер документа об отгрузке"
+                )
+            elif not DateTimeUtils.parse_date_text(
+                    self._proof_doc.date):
+                errors.append(
+                    "Дата документа об отгрузке не в формате "
+                    "ДД.ММ.ГГГГ"
+                )
         if (
                 self.correction_checkbox.isChecked()
                 and not self._correction_number
@@ -946,22 +960,21 @@ class UpdXmlGenerationDialog(BaseEditDialog):
         proof_name = ""
         proof_number = ""
         proof_date = ""
-        if not is_invoice:
-            if (
-                    self.proof_checkbox.isChecked()
-                    and self._proof_doc is not None
-            ):
-                proof_name = self._proof_doc.name.strip()
-                proof_number = self._proof_doc.number.strip()
-                proof_date = DateTimeUtils.parse_date_text(
-                    self._proof_doc.date
-                )
-            else:
-                proof_name = self.PROOF_NAME_DEFAULT
-                proof_number = self.number_edit.text().strip()
-                proof_date = DateTimeUtils.parse_date_text(
-                    self.date_edit.text()
-                )
+        if (
+                self.proof_checkbox.isChecked()
+                and self._proof_doc is not None
+        ):
+            proof_name = self._proof_doc.name.strip()
+            proof_number = self._proof_doc.number.strip()
+            proof_date = DateTimeUtils.parse_date_text(
+                self._proof_doc.date
+            )
+        else:
+            proof_name = self.PROOF_NAME_DEFAULT
+            proof_number = self.number_edit.text().strip()
+            proof_date = DateTimeUtils.parse_date_text(
+                self.date_edit.text()
+            )
 
         basis = None
         if (
@@ -1039,8 +1052,8 @@ class UpdXmlDocumentDialog(BaseEditDialog):
         self.bg_color = ColorCalculator.derive(
             parent_bg,
             r_fn=lambda r: r + 20,
-            g_fn=lambda g: g - 10,
-            b_fn=lambda b: b + 10,
+            g_fn=lambda g: g - 20,
+            b_fn=lambda b: b + 50,
             alpha=0.95,
         )
 

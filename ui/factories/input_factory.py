@@ -64,6 +64,32 @@ class InputWidgetFactory:
     """
 
     @staticmethod
+    def _set_explicit_colors(widget, bg_color, text_color) -> None:
+        """Записывает явно переданные цвета.
+
+        Вход:
+            widget — созданный виджет.
+            bg_color — фон, переданный в фабрику.
+            text_color — цвет текста, переданный в фабрику.
+
+        Роль:
+            Таблица не должна перекрашивать элементы, которым
+            цвет задан явно. Фон записывается только если он
+            отличается от дефолта фабрики. text_color пишется
+            только при не-None.
+        """
+        data = {}
+        if (
+                bg_color is not None
+                and bg_color != (60, 50, 70, 0.9)
+        ):
+            data["bg_color"] = bg_color
+        if text_color is not None:
+            data["text_color"] = text_color
+        if data:
+            widget._explicit_colors = data
+
+    @staticmethod
     def set_error_state(widget, is_error: bool) -> None:
         """Переключает визуальное состояние ошибки.
 
@@ -157,6 +183,9 @@ class InputWidgetFactory:
             "font_family": font_family,
             "extra_style": extra_style,
         }
+        InputWidgetFactory._set_explicit_colors(
+            line_edit, bg_color, text_color,
+        )
         return line_edit
 
     @staticmethod
@@ -198,6 +227,9 @@ class InputWidgetFactory:
             combo, bg_color, text_color, border, border_radius,
             padding, font_size, font_family, extra_style,
         )
+        InputWidgetFactory._set_explicit_colors(
+            combo, bg_color, text_color,
+        )
         return combo
 
     @staticmethod
@@ -236,7 +268,7 @@ class InputWidgetFactory:
             else:
                 bg_color = (new_r, new_g, new_b)
 
-        return InputWidgetFactory.create_line_edit(
+        line_edit = InputWidgetFactory.create_line_edit(
             parent,
             text=text,
             bg_color=bg_color,
@@ -246,6 +278,9 @@ class InputWidgetFactory:
             padding="3px",
             **kwargs
         )
+        if hasattr(line_edit, "_explicit_colors"):
+            del line_edit._explicit_colors
+        return line_edit
 
     @staticmethod
     def create_text_edit(parent, text="", placeholder="",
@@ -288,6 +323,9 @@ class InputWidgetFactory:
         WidgetStyle.apply_text_edit(
             te, bg_color, text_color, border, border_radius,
             padding, font_size, extra_style,
+        )
+        InputWidgetFactory._set_explicit_colors(
+            te, bg_color, text_color,
         )
         return te
 
@@ -334,6 +372,9 @@ class InputWidgetFactory:
             spin, bg_color, text_color, border, border_radius,
             padding, font_size, extra_style=extra_style,
         )
+        InputWidgetFactory._set_explicit_colors(
+            spin, bg_color, text_color,
+        )
         return spin
 
     @staticmethod
@@ -373,8 +414,10 @@ class InputWidgetFactory:
             dt, bg_color, text_color, border, border_radius,
             padding, font_size, extra_style=extra_style,
         )
+        InputWidgetFactory._set_explicit_colors(
+            dt, bg_color, text_color,
+        )
         return dt
-
     @staticmethod
     def create_date_edit(parent, value=None,
                          bg_color=(60, 50, 70, 0.9),
@@ -413,5 +456,8 @@ class InputWidgetFactory:
         WidgetStyle.apply_date_edit(
             de, bg_color, text_color, border, border_radius,
             padding, font_size, extra_style,
+        )
+        InputWidgetFactory._set_explicit_colors(
+            de, bg_color, text_color,
         )
         return de

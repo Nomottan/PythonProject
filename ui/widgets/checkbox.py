@@ -105,6 +105,7 @@ class CheckBox(QWidget):
         self._pressed = False
         self._read_only = read_only
         self._text_padding = text_padding
+        self._font_size = font_size
         self._border = border
 
         self._text_label = LabelFactory.create_label(
@@ -259,6 +260,48 @@ class CheckBox(QWidget):
                 padding=self._text_padding, square_size=self._square_size,
                 border=self._border,
             )
+
+    def apply_element_style(self, style) -> None:
+        """Применяет общий стиль элемента к CheckBox.
+
+        Вход:
+            style — ElementStyle.
+
+        Роль:
+            Меняет фон композита, цвет индикатора и текста.
+            Рамка берётся из style только если она задана явно;
+            иначе сохраняется исходная рамка конструктора.
+        """
+        if style is None or style.bg_color is None:
+            return
+
+        self.bg_color = style.bg_color
+        text_color = (
+            style.text_color
+            if style.text_color is not None
+            else ColorCalculator.text_for(self.bg_color)
+        )
+        self._icon_color = text_color
+
+        if style.border_color is not None and style.border_width > 0:
+            self._border = (
+                f"{style.border_width}px solid "
+                f"{ColorCalculator.to_str(style.border_color)}"
+            )
+
+        WidgetStyle.apply_checkbox(
+            self, self.bg_color, error_color=None,
+            padding=self._text_padding, square_size=self._square_size,
+            border=self._border,
+        )
+        WidgetStyle.apply_label(
+            self._text_label,
+            (0, 0, 0, 0),
+            text_color,
+            padding=self._text_padding,
+            font_size=self._font_size,
+        )
+        self._refresh_icon()
 
     # ---------- Обработчики мыши ----------
 

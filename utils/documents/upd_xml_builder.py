@@ -173,13 +173,22 @@ class UpdXmlBuilder:
             if seller_shipping is None:
                 XmlUtils.add(gruz_ot, "ОнЖе", text="он же")
             else:
-                cls._build_party_body(gruz_ot, seller_shipping)
+                gruz_otpr = XmlUtils.add(gruz_ot, "ГрузОтпр")
+                cls._build_party_body(gruz_otpr, seller_shipping)
 
         if include_receiver_shipping:
             gruz_poluch = XmlUtils.add(sv_sch_fakt, "ГрузПолуч")
             cls._build_party_body(
                 gruz_poluch, buyer_shipping or buyer,
             )
+
+        shipment_proof = cls._resolve_shipment_proof(header)
+        if shipment_proof is not None:
+            XmlUtils.add(sv_sch_fakt, "ДокПодтвОтгрНом", {
+                "РеквНаимДок": shipment_proof.name,
+                "РеквНомерДок": shipment_proof.number,
+                "РеквДатаДок": shipment_proof.date,
+            })
 
         sv_pokup = XmlUtils.add(sv_sch_fakt, "СвПокуп")
         cls._build_party_body(sv_pokup, buyer)
@@ -195,21 +204,7 @@ class UpdXmlBuilder:
             ),
         })
 
-        if (
-                header.function in ("СЧФДОП", "ДОП")
-                and header.dop_sv_fhzh1_code
-        ):
-            XmlUtils.add(sv_sch_fakt, "ДопСвФХЖ1", {
-                "СпОбстФДОП": header.dop_sv_fhzh1_code,
-            })
-
-        shipment_proof = cls._resolve_shipment_proof(header)
-        if shipment_proof is not None:
-            XmlUtils.add(sv_sch_fakt, "ДокПодтвОтгрНом", {
-                "РеквНаимДок": shipment_proof.name,
-                "РеквНомерДок": shipment_proof.number,
-                "РеквДатаДок": shipment_proof.date,
-            })
+        cls._build_dop_sv_fhzh1(sv_sch_fakt, header)
 
         tabl = XmlUtils.add(doc, "ТаблСчФакт")
         total_no_vat = Decimal("0.00")
@@ -285,6 +280,25 @@ class UpdXmlBuilder:
         return root
 
     @classmethod
+    def _build_dop_sv_fhzh1(cls, sv_sch_fakt, header: DocumentHeader) -> None:
+        """Строит ДопСвФХЖ1 с правильным атрибутом по функции."""
+        code = (header.dop_sv_fhzh1_code or "").strip()
+        if not code:
+            return
+
+        attr_name = {
+            "СЧФ": "СпОбстФСЧФ",
+            "СЧФДОП": "СпОбстФСЧФДОП",
+            "ДОП": "СпОбстФДОП",
+        }.get(header.function)
+        if attr_name is None:
+            return
+
+        XmlUtils.add(sv_sch_fakt, "ДопСвФХЖ1", {
+            attr_name: code,
+        })
+
+    @classmethod
     def _build_transfer(cls, doc, header: DocumentHeader) -> None:
         """Строит блок СвПродПер."""
         sv_prod_per = XmlUtils.add(doc, "СвПродПер")
@@ -346,11 +360,13 @@ class UpdXmlBuilder:
                 "Отчество": party.middle_name,
             })
         else:
-            XmlUtils.add(id_sv, "СвЮЛУч", {
+            sv_ul_attrs = {
                 "ИННЮЛ": party.inn,
-                "КПП": party.kpp,
                 "НаимОрг": party.legal_name,
-            })
+            }
+            if party.kpp:
+                sv_ul_attrs["КПП"] = party.kpp
+            XmlUtils.add(id_sv, "СвЮЛУч", sv_ul_attrs)
 
         address = party.address or AddressModel()
         addr_attrs = {}
@@ -358,22 +374,27 @@ class UpdXmlBuilder:
             addr_attrs["ГЛНМеста"] = party.gln
 
         addr = XmlUtils.add(parent, "Адрес", addr_attrs)
-        if (
-                address.index
-                and address.region_code
-                and address.region_name
-        ):
-            XmlUtils.add(addr, "АдрРФ", {
-                "Индекс": address.index,
+        if address.region_code and address.region_name:
+            addr_rf_attrs = {
                 "КодРегион": address.region_code,
                 "НаимРегион": address.region_name,
-                "Город": address.city,
-                "НаселПункт": address.settlement,
-                "Улица": address.street,
-                "Дом": address.house,
-                "Корпус": address.building,
-                "Кварт": address.apartment,
-            })
+            }
+            if address.index:
+                addr_rf_attrs["Индекс"] = address.index
+            if address.city:
+                addr_rf_attrs["Город"] = address.city
+            if address.settlement:
+                addr_rf_attrs["НаселПункт"] = address.settlement
+            if address.street:
+                addr_rf_attrs["Улица"] = address.street
+            if address.house:
+                addr_rf_attrs["Дом"] = address.house
+            if address.building:
+                addr_rf_attrs["Корпус"] = address.building
+            if address.apartment:
+                addr_rf_attrs["Кварт"] = address.apartment
+
+            XmlUtils.add(addr, "АдрРФ", addr_rf_attrs)
         else:
             XmlUtils.add(addr, "АдрИнф", {
                 "АдрТекст": str(address).strip(),
@@ -384,15 +405,7 @@ class UpdXmlBuilder:
     @staticmethod
     def _resolve_shipment_proof(header: DocumentHeader
                                 ) -> Optional[ShipmentProof]:
-        """Возвращает документ об отгрузке для строки 5а.
-
-        ДокПодтвОтгрНом пишется только если shipment_proof
-        передан явно. Fallback на НаимДокОпр/номер/дату убран:
-        чекбокс «Нужен документ об отгрузке?» управляет
-        наличием блока.
-        """
-        if header.function == "СЧФ":
-            return None
+        """Возвращает документ об отгрузке для строки 5а."""
         return header.shipment_proof
 
     @classmethod
@@ -402,18 +415,7 @@ class UpdXmlBuilder:
                        has_kiz: bool) -> str:
         """Собирает ИдФайл.
 
-        Вход:
-            header — заголовок документа.
-            seller — продавец.
-            buyer — покупатель.
-            has_kiz — есть ли в документе КИЗы.
-
-        Выход:
-            Строка ИдФайл с N3=1 при КИЗах и N7=00.
-
-        Роль:
-            Публичная точка для pipeline и writer: стратегия long
-            использует тот же ИдФайл, что и корень XML.
+        Формат не меняю по указанию Пользователя.
         """
         parsed_date = DateParser.parse_dotted(header.date)
         date_part = (

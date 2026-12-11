@@ -35,6 +35,7 @@ class _DropdownRow(QWidget):
         self._hover = False
         self._pressed = False
         self.is_selected = False
+        self.setObjectName(f"dropdown_row_{id(self)}")
         self.setAttribute(Qt.WA_StyledBackground, True)
 
     def enterEvent(self, e):
@@ -67,9 +68,7 @@ class _DropdownRow(QWidget):
             bg = ColorCalculator.hover(self._bg_color)
         else:
             bg = (0, 0, 0, 0)
-        self.setStyleSheet(
-            f"background-color: {ColorCalculator.to_str(bg)}; border-radius: 4px;"
-        )
+        WidgetStyle.apply_panel(self, bg, border_radius=4)
 
 
 class DropdownComposite(QWidget):
@@ -141,10 +140,12 @@ class DropdownComposite(QWidget):
         self._row_texts = []
         self._row_disabled = []
         self._row_is_separator = []
+        self._tooltip_controller = None
 
         self._current_index = -1
         self._selected_indices = set()
         self._popup = None
+        self._popup_container = None
         self._popup_direction = "down"
 
         if self.settings["popup_bg_color"] is None:
@@ -272,6 +273,57 @@ class DropdownComposite(QWidget):
 
         self._update_button_icon()
 
+
+
+    @staticmethod
+    def _get_checkbox_class():
+        """Лениво возвращает CheckBox или None.
+
+        Выход:
+            Класс CheckBox или None, если модуль недоступен.
+
+        Роль:
+            Dropdown не должен падать при переносе в проект без
+            кастомного CheckBox. Все проверки sync_checkboxes
+            используют этот метод.
+        """
+        try:
+            from ui.widgets.checkbox import CheckBox
+        except (ImportError, AttributeError):
+            return None
+        return CheckBox
+
+    def apply_element_style(self, style) -> None:
+        """Применяет общий стиль элемента к dropdown.
+
+        Вход:
+            style — ElementStyle.
+
+        Роль:
+            Триггер и popup получают bg_color стиля.
+            Popup дополнительно получает контрастный бордер,
+            чтобы не сливаться с фоном и другими dropdown.
+        """
+        if style is None or style.bg_color is None:
+            return
+
+        self._popup_bg = style.bg_color
+        self.settings["popup_bg_color"] = style.bg_color
+        self.settings["popup_border_radius"] = style.border_radius
+
+        if self._tooltip_controller is not None:
+            self._tooltip_controller.set_bg_color(self._popup_bg)
+
+        border_color = ColorCalculator.text_for(style.bg_color)
+        popup_border = f"1px solid {border_color}"
+        self.settings["popup_border"] = popup_border
+
+        self._update_trigger_style()
+        self._update_trigger_text_color(style.text_color)
+        self._update_arrow_style()
+        self._update_rows_bg()
+        self._update_popup_container_style(popup_border)
+
     def _update_trigger_style(self):
         """Меняет фон триггера при открытии/закрытии."""
         is_open = self._popup and self._popup.isVisible()
@@ -307,6 +359,116 @@ class DropdownComposite(QWidget):
             IconRenderer.make_arrow(direction, self._arrow_btn, bg_color=self._popup_bg)
         )
 
+    def _update_trigger_text_color(self, text_color) -> None:
+        """Обновляет цвет текста триггера.
+
+        Вход:
+            text_color — цвет текста из ElementStyle.
+
+        Роль:
+            Editable-триггер — QLineEdit, обычный — QLabel.
+            Оба перекрашиваются через WidgetStyle.
+        """
+        if not hasattr(self, "_text_label"):
+            return
+
+        if isinstance(self._text_label, QLineEdit):
+            WidgetStyle.apply_line_edit(
+                self._text_label,
+                (0, 0, 0, 0),
+                text_color,
+                border="none",
+                border_radius=0,
+                padding="0px",
+            )
+            self._text_label._style_kwargs = {
+                "bg_color": (0, 0, 0, 0),
+                "text_color": text_color,
+                "border": "none",
+                "border_radius": 0,
+                "padding": "0px",
+                "font_size": None,
+                "font_family": None,
+                "extra_style": "",
+            }
+            return
+
+        WidgetStyle.apply_label(
+            self._text_label,
+            (0, 0, 0, 0),
+            text_color,
+            padding="4px 8px",
+            border_radius=0,
+        )
+
+    def _update_arrow_style(self) -> None:
+        """Перекрашивает кнопку-стрелку и обновляет иконку."""
+        if not hasattr(self, "_arrow_btn"):
+            return
+
+        arrow_bg = ColorCalculator.element_bg_for(self._popup_bg)
+        WidgetStyle.apply_button(
+            self._arrow_btn,
+            arrow_bg,
+            padding="0px",
+            border_radius=max(
+                2, self.settings["popup_border_radius"] - 2,
+            ),
+        )
+        self._update_button_icon()
+
+    def _update_rows_bg(self) -> None:
+        """Обновляет фон строк popup."""
+        for row in self._rows:
+            if isinstance(row, _DropdownRow):
+                row.bg_color = self._popup_bg
+                row._bg_color = self._popup_bg
+                row._update_style()
+
+    def _update_popup_container_style(self, border: str) -> None:
+        """Перекрашивает уже собранный popup.
+
+        Вход:
+            border — CSS-рамка popup.
+
+        Роль:
+            Если popup ещё не собран — новые цвета применятся
+            при _build_popup через settings и _popup_bg.
+        """
+        container = self._popup_container
+        if container is None:
+            return
+
+        WidgetStyle.apply_panel(
+            container,
+            self._popup_bg,
+            border=border,
+            border_radius=self.settings["popup_border_radius"],
+        )
+
+    def _ensure_tooltip_controller(self):
+        """Лениво создаёт TooltipController.
+
+        Выход:
+            TooltipController или None, если модуль недоступен.
+
+        Роль:
+            Dropdown не должен падать при переносе в проект без
+            TooltipFactory. Импорт выполняется только при первом
+            item с tooltip.
+        """
+        if self._tooltip_controller is not None:
+            return self._tooltip_controller
+
+        try:
+            from ui.factories.tooltip_factory import TooltipController
+        except (ImportError, AttributeError):
+            return None
+
+        self._tooltip_controller = TooltipController(
+            self, self._popup_bg,
+        )
+        return self._tooltip_controller
 
     # ---------- Публичный API ----------
 
@@ -323,6 +485,7 @@ class DropdownComposite(QWidget):
                 self.close()
             self._popup.deleteLater()
             self._popup = None
+            self._popup_container = None
 
         self._rows.append(row_widget)
         self._row_datas.append(data)
@@ -365,10 +528,12 @@ class DropdownComposite(QWidget):
     def clear_items(self) -> None:
         """Очищает список полностью."""
 
-
         if self._popup:
             self._popup.deleteLater()
             self._popup = None
+            self._popup_container = None
+        if self._tooltip_controller is not None:
+            self._tooltip_controller.clear()
         self._rows.clear()
         self._row_datas.clear()
         self._row_texts.clear()
@@ -497,6 +662,8 @@ class DropdownComposite(QWidget):
 
     def close(self) -> None:
         """Закрывает выпадающий список."""
+        if self._tooltip_controller is not None:
+            self._tooltip_controller.hide()
         # Принудительно закрываем дочерние попапы
         if hasattr(self, "_child_dropdowns"):
             for child in self._child_dropdowns:
@@ -731,6 +898,13 @@ class DropdownComposite(QWidget):
                     widgets.append(QSpacerItem(0, 0, QSizePolicy.Expanding, QSizePolicy.Minimum))
 
         row = _DropdownRow(None, self._popup_bg)
+        tooltip_text = (config.get("tooltip") or "").strip()
+        if tooltip_text:
+            controller = self._ensure_tooltip_controller()
+            if controller is not None:
+                controller.install(row)
+                controller.set_text(row, tooltip_text)
+
         row_layout = QHBoxLayout(row)
         if self.settings.get("layout_direction") == "vertical":
             row_layout.setContentsMargins(0, 2, 0, 2)  # <--- Возвращаем вертикальные отступы
@@ -750,26 +924,30 @@ class DropdownComposite(QWidget):
         row.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         row_checkboxes = []
         if self.settings.get("sync_checkboxes", False):
-            from ui.widgets.checkbox import CheckBox
-            row_checkboxes = row.findChildren(CheckBox)
-            for cb in row_checkboxes:
-                cb.toggled.connect(
-                    lambda checked, idx=index: self._on_row_checkbox_toggled(idx, checked)
-                )
+            checkbox_cls = self._get_checkbox_class()
+            if checkbox_cls is not None:
+                row_checkboxes = row.findChildren(checkbox_cls)
+                for cb in row_checkboxes:
+                    cb.toggled.connect(
+                        lambda checked, idx=index:
+                        self._on_row_checkbox_toggled(idx, checked)
+                    )
 
         original_mouse_press = row.mousePressEvent
 
         def mouse_press(event, idx=index):
             if event.button() == Qt.LeftButton:
-                if self.settings.get("sync_checkboxes", False) and row_checkboxes:
-                    # Проверяем, не кликнули ли мы прямо по чекбоксу
-                    from ui.widgets.checkbox import CheckBox
-                    child = row.childAt(event.position().toPoint())
-                    while child:
-                        if isinstance(child, CheckBox):
-                            return  # Чекбокс сам обработает клик
-                        child = child.parent()
-                    # Если клик по пустому месту строки — программно нажимаем чекбокс
+                if (
+                        self.settings.get("sync_checkboxes", False)
+                        and row_checkboxes
+                ):
+                    checkbox_cls = self._get_checkbox_class()
+                    if checkbox_cls is not None:
+                        child = row.childAt(event.position().toPoint())
+                        while child:
+                            if isinstance(child, checkbox_cls):
+                                return
+                            child = child.parent()
                     row_checkboxes[0].toggle()
                     return
                 self.item_clicked.emit(idx)
@@ -791,6 +969,7 @@ class DropdownComposite(QWidget):
 
         container = QWidget(self._popup)
         container.setObjectName("dropdown_popup_container")
+        self._popup_container = container
         container.mousePressEvent = lambda e: e.accept()
         self._popup.mousePressEvent = lambda e: e.accept()
 
@@ -1043,12 +1222,13 @@ class DropdownComposite(QWidget):
                 row._update_style()
 
                 if self.settings.get("sync_checkboxes", False):
-                    from ui.widgets.checkbox import CheckBox
-                    checkboxes = row.findChildren(CheckBox)
-                    for cb in checkboxes:
-                        cb.blockSignals(True)
-                        cb.setChecked(i in self._selected_indices)
-                        cb.blockSignals(False)
+                    checkbox_cls = self._get_checkbox_class()
+                    if checkbox_cls is not None:
+                        checkboxes = row.findChildren(checkbox_cls)
+                        for cb in checkboxes:
+                            cb.blockSignals(True)
+                            cb.setChecked(i in self._selected_indices)
+                            cb.blockSignals(False)
 
     def _on_scroll(self, value: int = 0) -> None:
         """Закрывает вложенные списки при скролле."""
@@ -1103,18 +1283,17 @@ class DropdownComposite(QWidget):
 
             # 3. Клик по кнопке-триггеру
             if self._trigger.rect().contains(self._trigger.mapFromGlobal(pos)):
-                from ui.widgets.checkbox import CheckBox
-                clicked_widget = self._trigger.childAt(self._trigger.mapFromGlobal(pos))
-                while clicked_widget:
-                    if isinstance(clicked_widget, CheckBox):
-                        # Программно кликаем по чекбоксу и поглощаем клик.
-                        # Popup останется открытым, а тристейт сработает.
-                        clicked_widget._toggle()
-                        return True
-                    clicked_widget = clicked_widget.parent()
+                checkbox_cls = self._get_checkbox_class()
+                if checkbox_cls is not None:
+                    clicked_widget = self._trigger.childAt(
+                        self._trigger.mapFromGlobal(pos)
+                    )
+                    while clicked_widget:
+                        if isinstance(clicked_widget, checkbox_cls):
+                            clicked_widget._toggle()
+                            return True
+                        clicked_widget = clicked_widget.parent()
 
-                # Клик по пустому месту триггера или стрелке — закрываем и поглощаем.
-                # (Поглощение предотвращает вызов trigger_mouse_press, который вызвал бы мерцание).
                 self.close()
                 return True
 

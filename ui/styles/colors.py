@@ -367,23 +367,40 @@ class ColorCalculator:
         return ColorCalculator.to_str(text)
 
     @staticmethod
-    def text_for(bg_color, forced=None) -> str:
+    def text_for(bg_color, forced=None, widget=None) -> str:
         """Определяет контрастный цвет текста для фона.
 
         Вход:
             bg_color — кортеж или строка.
             forced — если задан, возвращается как есть.
+            widget — опциональный виджет. Если фон прозрачный,
+                     используется для подъёма до эффективного
+                     цвета родителя.
 
         Выход: CSS-цвет текста (#000000 / rgb(...) / rgba(...)).
 
-        Роль: если forced задан — используем его. Иначе нормализуем
-              bg_color к RGBA и по средней яркости avg = (r+g+b)//3
-              вычисляем «инверсный по яркости» цвет. Формула:
-              целевое значение + по-канальное смещение на 1/10
-              разницы — визуальный результат как в оригинале.
+        Роль: если forced задан — используем его. Иначе, если
+              передан widget и alpha фона равна 0, фон резолвится
+              через BackgroundResolver. Если фон уже непрозрачный —
+              резолв не выполняется. Дальше — стандартная формула
+              _text_color.
         """
         if forced is not None:
             return forced
+
+        if widget is not None:
+            rgba = ColorCalculator.to_rgba(bg_color)
+            if rgba is None or rgba[3] == 0.0:
+                try:
+                    from ui.styles.bg_resolver import BackgroundResolver
+                    resolved = BackgroundResolver.resolve_bg_color(
+                        widget, None,
+                    )
+                except ImportError:
+                    resolved = None
+                if resolved is not None:
+                    bg_color = resolved
+
         return ColorCalculator._text_color(bg_color, 80, -140)
 
     @staticmethod
@@ -490,7 +507,7 @@ class ColorCalculator:
         if rgba is None:
             return None
         r, g, b, a = rgba
-        avg = (r + g + b) / 3
+        avg = int((r + g + b) / 3)
         new_r = ColorCalculator.clamp(avg * 1.3)
         new_g = ColorCalculator.clamp(avg * 0.7)
         new_b = ColorCalculator.clamp(avg * 0.7)
@@ -565,6 +582,44 @@ class ColorCalculator:
             StatusLog._calc_border, MessageDialog._calc_*.
         """
         return max(0, min(255, int(v)))
+
+    @staticmethod
+    def shift_from_peak(color, inverse: bool = False,
+                        percent: int = 10) -> tuple:
+        """Сдвигает каналы на процент от максимального канала.
+
+        Вход:
+            color — кортеж (r, g, b) или (r, g, b, a) либо строка.
+            inverse — True меняет направление сдвига.
+            percent — процент от максимального канала.
+
+        Выход:
+            Кортеж с сохранённой alpha.
+
+        Роль:
+            Единая формула цветовой схемы CompositeTable:
+                shift = int(max(r, g, b) * percent / 100);
+                тёмный фон — прибавляем shift;
+                светлый фон — вычитаем shift;
+                inverse переключает направление.
+        """
+        rgba = ColorCalculator.to_rgba(color)
+        if rgba is None:
+            return (0, 0, 0)
+
+        r, g, b, alpha = rgba
+        shift = int(max(r, g, b) * percent / 100)
+        dark, _avg = ColorCalculator.is_dark((r, g, b))
+
+        direction = 1 if dark else -1
+        if inverse:
+            direction = -direction
+
+        new_r = ColorCalculator.clamp(r + shift * direction)
+        new_g = ColorCalculator.clamp(g + shift * direction)
+        new_b = ColorCalculator.clamp(b + shift * direction)
+
+        return ColorCalculator.pack_rgba(new_r, new_g, new_b, alpha)
 
     @staticmethod
     def derive(base: tuple, r_fn, g_fn, b_fn, alpha=0.95) -> tuple:

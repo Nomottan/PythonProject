@@ -65,6 +65,29 @@ class ButtonFactory:
     """
 
     @staticmethod
+    def _set_explicit_colors(widget, bg_color, text_color) -> None:
+        """Записывает явно переданные цвета кнопки.
+
+        Вход:
+            widget — созданная кнопка.
+            bg_color — итоговый явный фон или None.
+            text_color — явный цвет текста или None.
+
+        Роль:
+            Таблица не должна перекрашивать кнопки, которым
+            цвет задан явно. Если bg_color не передан и
+            bg_modifier не использован, фон остаётся свободным
+            для стиля таблицы.
+        """
+        data = {}
+        if bg_color is not None:
+            data["bg_color"] = bg_color
+        if text_color is not None:
+            data["text_color"] = text_color
+        if data:
+            widget._explicit_colors = data
+
+    @staticmethod
     def create_button(parent, text, bg_color=None, text_color=None,
                       padding="8px 16px", fixed_size=None, alignment=None,
                       object_name=None, cursor_shape=None, border_radius=5,
@@ -106,6 +129,7 @@ class ButtonFactory:
 
         Выход: QPushButton с QSS.
         """
+        original_bg = bg_color
         btn = QPushButton(text, parent)
         btn.setAutoDefault(False)
         btn.setDefault(False)
@@ -146,6 +170,14 @@ class ButtonFactory:
             btn, bg_color, text_color, padding, border_radius, border,
             font_size, font_family, font_weight, alignment,
             hover_color, pressed_color, disabled_color, extra_style,
+        )
+        explicit_bg = (
+            bg_color
+            if original_bg is not None or bg_modifier is not None
+            else None
+        )
+        ButtonFactory._set_explicit_colors(
+            btn, explicit_bg, text_color,
         )
         return btn
 
