@@ -47,6 +47,8 @@ class CompositeTable(QWidget):
     header_clicked = Signal(str)
     dynamic_variant_changed = Signal(object, str, object)
     add_requested = Signal()
+    row_removed = Signal(object)
+    row_restored = Signal(object)
 
     _DEFAULT_SETTINGS = {
         "bg_color": None,
@@ -66,7 +68,8 @@ class CompositeTable(QWidget):
         "scrollbar_radius": 6,
     }
 
-    def __init__(self, parent=None, config: dict = None):
+    def __init__(self, parent=None, config: dict = None,
+                 logger=None, bg_color=None):
         """Конструктор.
 
         Вход:
@@ -75,10 +78,19 @@ class CompositeTable(QWidget):
                 settings — общие настройки;
                 columns — список колонок;
                 rows — список строк (опционально).
+            logger — LoggerV2 или None.
+            bg_color — цвет таблицы или None.
         """
         super().__init__(parent)
 
-        config = config or {}
+        config = dict(config or {})
+        if logger is not None:
+            config["logger"] = logger
+        if bg_color is not None:
+            settings = dict(config.get("settings") or {})
+            settings["bg_color"] = bg_color
+            config["settings"] = settings
+
         self.settings = self._DEFAULT_SETTINGS.copy()
         self.settings.update(config.get("settings", {}))
 
@@ -105,6 +117,12 @@ class CompositeTable(QWidget):
         self._header_bg = ColorCalculator.shift_from_peak(
             self._bg_color,
         )
+        self._debug(
+            "CompositeTable.__init__: вход "
+            f"columns={len(config.get('columns') or [])}, "
+            f"rows={len(config.get('rows') or [])}, "
+            f"bg_color={self._bg_color!r}"
+        )
 
         self._columns = []
         self._column_by_key = {}
@@ -115,6 +133,10 @@ class CompositeTable(QWidget):
         self._header_row = None
         self._header_cells = {}
         self._header_containers = {}
+        self._header_scrollbar_spacer = None
+        self._outer_content = None
+        self._outer_layout = None
+        self._rows_scroll = None
         self._sort_column_key = None
         self._sort_desc = False
         self._dynamic_enabled = False
@@ -133,6 +155,20 @@ class CompositeTable(QWidget):
                 row_key=row.get("key"),
                 row_widget=row.get("widget"),
             )
+        self._debug(
+            "CompositeTable.__init__: выход "
+            f"columns={len(self._columns)}, "
+            f"rows={len(self._row_records)}"
+        )
+
+    def _debug(self, message: str) -> None:
+        """Пишет debug в логгер таблицы.
+
+        Вход:
+            message — текст сообщения.
+        """
+        if self._logger is not None:
+            self._logger.debug(message)
 
     # ---------- Сборка ----------
 
@@ -143,25 +179,66 @@ class CompositeTable(QWidget):
         layout.setSpacing(0)
         self._main_layout = layout
 
-        scroll, content_widget, content_layout = (
+        header_scroll, header_content, header_layout = (
+            ListWidgetFactory.create_scroll_container(
+                self,
+                spacing=0,
+                bg_color=self._bg_color,
+            )
+        )
+        header_scroll.setWidgetResizable(True)
+        header_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        header_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        header_scroll.setFixedHeight(0)
+
+        rows_scroll, rows_content, rows_layout = (
             ListWidgetFactory.create_scroll_container(
                 self,
                 spacing=self.settings["row_spacing"],
                 bg_color=self._bg_color,
             )
         )
-        self._scroll = scroll
-        self._content_widget = content_widget
-        self._content_layout = content_layout
+        rows_scroll.setWidgetResizable(True)
+        rows_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        rows_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
 
-        layout.addWidget(scroll, 1)
+        layout.addWidget(header_scroll)
+        layout.addWidget(rows_scroll, 1)
+
+        self._scroll = rows_scroll
+        self._header_scroll = header_scroll
+        self._header_content = header_content
+        self._header_layout = header_layout
+        self._rows_scroll = rows_scroll
+        self._content_widget = rows_content
+        self._content_layout = rows_layout
+        self._content_layout.addStretch(1)
+
+        rows_scroll.horizontalScrollBar().valueChanged.connect(
+            self._on_rows_horizontal_scroll,
+        )
+        rows_scroll.horizontalScrollBar().rangeChanged.connect(
+            self._on_rows_horizontal_range_changed,
+        )
+        rows_scroll.verticalScrollBar().rangeChanged.connect(
+            self._on_rows_scroll_range_changed,
+        )
+
         self._footer = None
         self._rebuild_footer()
+
+    def _footer_button_bg(self):
+        """Возвращает фон кнопок нижней панели."""
+        return ColorCalculator.element_bg_for(
+            self._bg_color,
+            r_div=1, g_div=1, b_div=1, divisor=8,
+        )
 
     def _rebuild_footer(self) -> None:
         """Пересобирает нижнюю панель по настройкам."""
         if self._footer is not None:
             self._main_layout.removeWidget(self._footer)
+            self._footer.hide()
             self._footer.deleteLater()
             self._footer = None
 
@@ -178,20 +255,25 @@ class CompositeTable(QWidget):
             return
 
         buttons = []
+        footer_bg = self._footer_button_bg()
         if show_add:
             add_btn = ButtonFactory.create_button(
-                self, "Добавить", self._bg_color,
+                self, "Добавить", footer_bg,
                 padding="6px 12px",
             )
-            add_btn.clicked.connect(self.add_requested.emit)
+            add_btn.clicked.connect(
+                lambda checked=False: self.add_requested.emit()
+            )
             buttons.append(add_btn)
 
         if show_undo:
             undo_btn = ButtonFactory.create_button(
-                self, "Вернуть", self._bg_color,
+                self, "Вернуть", footer_bg,
                 padding="6px 12px",
             )
-            undo_btn.clicked.connect(self.undo_last_removed)
+            undo_btn.clicked.connect(
+                lambda checked=False: self.undo_last_removed()
+            )
             buttons.append(undo_btn)
 
         position = self.settings.get("add_button_position", "footer_left")
@@ -232,9 +314,14 @@ class CompositeTable(QWidget):
 
     def _column_settings(self, column: dict) -> dict:
         """Возвращает настройки колонки с учётом общих."""
+        overrides = {}
+        for key in ("width", "stretch", "sorting_enabled", "fit_content"):
+            if key in column:
+                overrides[key] = column[key]
+        overrides.update(column.get("settings", {}))
         return self._deep_merge(
             self.settings,
-            column.get("settings", {}),
+            overrides,
         )
 
     def set_columns(self, columns: list[dict]) -> None:
@@ -254,9 +341,13 @@ class CompositeTable(QWidget):
                     sort_key — callable(row_data, cell_widget);
                     header — строка.
         """
+        self._debug(
+            f"CompositeTable.set_columns: вход columns={len(columns or [])}"
+        )
         self.clear_rows()
         self._columns = []
         self._column_by_key = {}
+        self._column_layout = {}
         self._dynamic_enabled = False
 
         for column in columns:
@@ -271,6 +362,10 @@ class CompositeTable(QWidget):
                 self._dynamic_enabled = True
 
         self._rebuild_header()
+        self._debug(
+            "CompositeTable.set_columns: выход "
+            f"keys={[c['key'] for c in self._columns]}"
+        )
 
     def _create_header_widget(self, column: dict):
         """Создаёт виджет заголовка колонки."""
@@ -300,6 +395,8 @@ class CompositeTable(QWidget):
             True, если show_delete_button=True и disposals
             не равен none.
         """
+        if any(column.get("builtin_delete") for column in self._columns):
+            return False
         return (
                 bool(self.settings.get("show_delete_button", False))
                 and self.settings.get("disposals", "none") != "none"
@@ -307,14 +404,25 @@ class CompositeTable(QWidget):
 
     def _rebuild_header(self) -> None:
         """Пересобирает строку заголовков."""
+        self._debug(
+            "CompositeTable._rebuild_header: вход "
+            f"columns={len(self._columns)}"
+        )
         if self._header_row is not None:
-            self._content_layout.removeWidget(self._header_row)
+            self._header_layout.removeWidget(self._header_row)
             self._header_row.deleteLater()
             self._header_row = None
             self._header_cells = {}
             self._header_containers = {}
+            self._header_scrollbar_spacer = None
 
         if not self._columns:
+            self._debug(
+                "CompositeTable._rebuild_header: колонок нет"
+            )
+            if self._header_scroll is not None:
+                self._header_scroll.setFixedHeight(0)
+            self._update_content_min_width()
             return
 
         widgets = []
@@ -329,7 +437,9 @@ class CompositeTable(QWidget):
                 self, "",
                 bg_color=(0, 0, 0, 0),
             )
-            container = self._wrap_cell(empty, None)
+            container = self._wrap_cell(
+                empty, None, self._header_content,
+            )
             widgets.append(container)
             column_index += 1
 
@@ -366,7 +476,9 @@ class CompositeTable(QWidget):
             else:
                 header_widget = raw_header
 
-            container = self._wrap_cell(header_widget, key)
+            container = self._wrap_cell(
+                header_widget, key, self._header_content,
+            )
             if sortable:
                 container.mousePressEvent = (
                     lambda event, k=key:
@@ -394,11 +506,26 @@ class CompositeTable(QWidget):
                 self, "",
                 bg_color=(0, 0, 0, 0),
             )
-            widgets.append(self._wrap_cell(empty, None))
+            widgets.append(
+                self._wrap_cell(empty, None, self._header_content)
+            )
+
+        spacer = LabelFactory.create_label(
+            self, "", bg_color=(0, 0, 0, 0),
+        )
+        spacer_width = 0
+        if self._rows_scroll is not None:
+            bar = self._rows_scroll.verticalScrollBar()
+            if bar.maximum() > bar.minimum():
+                spacer_width = bar.sizeHint().width()
+        spacer.setFixedWidth(spacer_width)
+        spacer.setVisible(spacer_width > 0)
+        widgets.append(spacer)
+        self._header_scrollbar_spacer = spacer
 
         header_bg = self._header_bg
         self._header_row = LayoutFactory.create_row(
-            self._content_widget,
+            self._header_content,
             *widgets,
             spacing=self.settings["column_spacing"],
             margins=(0, 2, 0, 2),
@@ -410,12 +537,21 @@ class CompositeTable(QWidget):
         WidgetStyle.apply_panel(
             self._header_row, header_bg, border_radius=6,
         )
-        self._content_layout.insertWidget(0, self._header_row)
-
-    def _wrap_cell(self, widget: QWidget, column_key):
+        self._header_layout.insertWidget(0, self._header_row)
+        if self._header_scroll is not None:
+            frame = self._header_scroll.frameWidth() * 2
+            self._header_scroll.setFixedHeight(
+                self._header_row.sizeHint().height() + frame,
+            )
+        self._update_content_min_width()
+        self._debug(
+            "CompositeTable._rebuild_header: выход "
+            f"header_height={self._header_scroll.height() if self._header_scroll else 0}"
+        )
+    def _wrap_cell(self, widget: QWidget, column_key, parent=None):
         """Оборачивает виджет ячейки в контейнер."""
         container = LayoutFactory.create_row(
-            self._content_widget,
+            parent if parent is not None else self._content_widget,
             widget,
             spacing=0,
             margins=(2, 0, 2, 0),
@@ -455,6 +591,10 @@ class CompositeTable(QWidget):
         Выход:
             row_key.
         """
+        self._debug(
+            "CompositeTable.add_row: вход "
+            f"row_key={row_key!r}, columns={len(self._columns)}"
+        )
         if row_key is None:
             row_key = uuid.uuid4().hex
 
@@ -545,21 +685,32 @@ class CompositeTable(QWidget):
         }
         self._row_records.append(record)
         self._row_by_key[row_key] = record
-        self._content_layout.addWidget(row_container)
+        self._content_layout.insertWidget(
+            self._content_layout.count() - 1,
+            row_container,
+        )
 
+        self._apply_fit_content_widths()
         self._apply_column_widths()
         self._apply_column_stretch()
         self._update_dynamic_headers()
         if self._sort_column_key is not None:
             self._sort_rows()
 
+        self._update_content_min_width()
+        self._debug(
+            "CompositeTable.add_row: выход "
+            f"row_key={row_key!r}, rows={len(self._row_records)}"
+        )
         return row_key
 
-    def _create_delete_button(self, row_key):
+    def _create_delete_button(self, row_key, size=None):
         """Создаёт кнопку удаления строки."""
         btn = ButtonFactory.create_delete_button(
             self,
-            callback=lambda k=row_key: self.remove_row(k),
+            callback=lambda checked=False, k=row_key: self.remove_row(k),
+            size=size,
+            bg_color=self._bg_color,
         )
         return btn
 
@@ -569,6 +720,12 @@ class CompositeTable(QWidget):
         Выход:
             (widget, variant_key_or_None).
         """
+        if column.get("builtin_delete"):
+            return self._create_delete_button(
+                row_key,
+                size=column.get("delete_button_size"),
+            ), None
+
         if column.get("dynamic"):
             variants = column.get("variants") or {}
             resolver = column.get("resolver")
@@ -624,33 +781,65 @@ class CompositeTable(QWidget):
 
     def remove_row(self, row_key) -> bool:
         """Удаляет строку и кладёт её в стек возврата."""
+        self._debug(
+            f"CompositeTable.remove_row: вход row_key={row_key!r}"
+        )
         record = self._row_by_key.get(row_key)
         if record is None:
+            self._debug(
+                "CompositeTable.remove_row: строка не найдена "
+                f"row_key={row_key!r}"
+            )
             return False
 
         index = self._row_records.index(record)
         self._content_layout.removeWidget(record["widget"])
+        record["widget"].hide()
         self._removed_stack.append((index, record))
         self._row_records.remove(record)
         del self._row_by_key[row_key]
         self._selected_keys.discard(row_key)
+        self.row_removed.emit(row_key)
 
+        self._apply_fit_content_widths()
+        self._apply_column_widths()
         self._update_dynamic_headers()
         self._rebuild_footer()
+        self._update_content_min_width()
+        self._debug(
+            "CompositeTable.remove_row: выход "
+            f"row_key={row_key!r}, rows={len(self._row_records)}"
+        )
         return True
 
     def undo_last_removed(self) -> bool:
         """Возвращает последнюю удалённую строку."""
+        self._debug(
+            "CompositeTable.undo_last_removed: вход "
+            f"stack={len(self._removed_stack)}"
+        )
         if not self._removed_stack:
+            self._debug(
+                "CompositeTable.undo_last_removed: стек пуст"
+            )
             return False
 
         index, record = self._removed_stack.pop()
         self._row_records.insert(index, record)
         self._row_by_key[record["key"]] = record
-        self._content_layout.addWidget(record["widget"])
+        self._content_layout.insertWidget(index, record["widget"])
+        record["widget"].show()
+        self.row_restored.emit(record["key"])
 
+        self._apply_fit_content_widths()
+        self._apply_column_widths()
         self._update_dynamic_headers()
         self._rebuild_footer()
+        self._update_content_min_width()
+        self._debug(
+            "CompositeTable.undo_last_removed: выход "
+            f"rows={len(self._row_records)}"
+        )
         return True
 
     def refresh_row(self, row_key, row_data: dict = None,
@@ -666,8 +855,16 @@ class CompositeTable(QWidget):
         Выход:
             True, если строка обновлена.
         """
+        self._debug(
+            "CompositeTable.refresh_row: вход "
+            f"row_key={row_key!r}, force={force}"
+        )
         record = self._row_by_key.get(row_key)
         if record is None:
+            self._debug(
+                "CompositeTable.refresh_row: строка не найдена "
+                f"row_key={row_key!r}"
+            )
             return False
 
         if not record["containers"]:
@@ -720,10 +917,16 @@ class CompositeTable(QWidget):
             )
 
         if changed:
+            self._apply_fit_content_widths()
             self._apply_column_widths()
             self._apply_column_stretch()
             self._update_dynamic_headers()
+            self._update_content_min_width()
 
+        self._debug(
+            "CompositeTable.refresh_row: выход "
+            f"row_key={row_key!r}, changed={changed}"
+        )
         return True
 
     @staticmethod
@@ -739,6 +942,9 @@ class CompositeTable(QWidget):
 
     def clear_rows(self) -> None:
         """Очищает все строки."""
+        self._debug(
+            f"CompositeTable.clear_rows: вход rows={len(self._row_records)}"
+        )
         for record in list(self._row_records):
             self._content_layout.removeWidget(record["widget"])
             record["widget"].deleteLater()
@@ -746,7 +952,11 @@ class CompositeTable(QWidget):
         self._row_by_key.clear()
         self._removed_stack.clear()
         self._selected_keys.clear()
+        self._apply_fit_content_widths()
+        self._apply_column_widths()
         self._rebuild_footer()
+        self._update_content_min_width()
+        self._debug("CompositeTable.clear_rows: выход")
 
     # ---------- Dynamic-заголовки ----------
 
@@ -790,10 +1000,16 @@ class CompositeTable(QWidget):
                 ]
                 header_widget.setText(" / ".join(texts))
 
+        self._update_content_min_width()
+
     # ---------- Сортировка ----------
 
     def _on_header_sort_clicked(self, column_key: str) -> None:
         """Переключает сортировку по колонке."""
+        self._debug(
+            "CompositeTable._on_header_sort_clicked: "
+            f"column={column_key!r}"
+        )
         column = self._column_by_key.get(column_key)
         if column is None or not self._is_sortable(column):
             return
@@ -822,6 +1038,10 @@ class CompositeTable(QWidget):
 
     def _sort_rows(self) -> None:
         """Сортирует строки по выбранной колонке."""
+        self._debug(
+            "CompositeTable._sort_rows: вход "
+            f"column={self._sort_column_key!r}, desc={self._sort_desc}"
+        )
         column = self._column_by_key.get(self._sort_column_key)
         if column is None:
             return
@@ -839,8 +1059,12 @@ class CompositeTable(QWidget):
 
         for record in self._row_records:
             self._content_layout.removeWidget(record["widget"])
-        for record in self._row_records:
-            self._content_layout.addWidget(record["widget"])
+        for index, record in enumerate(self._row_records):
+            self._content_layout.insertWidget(index, record["widget"])
+        self._debug(
+            "CompositeTable._sort_rows: выход "
+            f"rows={len(self._row_records)}"
+        )
 
     def _get_sort_values(self, record: dict, column: dict) -> list:
         """Возвращает значения сортировки для строки."""
@@ -980,20 +1204,153 @@ class CompositeTable(QWidget):
 
     def set_column_width(self, column_key: str, width: int) -> None:
         """Задаёт фиксированную ширину колонки."""
+        self._debug(
+            "CompositeTable.set_column_width: "
+            f"column={column_key!r}, width={width}"
+        )
         self._column_layout.setdefault(column_key, {})["width"] = width
         self._apply_column_widths()
 
     def set_column_stretch(self, column_key: str, stretch: int) -> None:
         """Задаёт stretch колонки."""
+        self._debug(
+            "CompositeTable.set_column_stretch: "
+            f"column={column_key!r}, stretch={stretch}"
+        )
         self._column_layout.setdefault(column_key, {})["stretch"] = stretch
         self._apply_column_stretch()
 
     def set_column_auto_width(self, column_key: str) -> None:
         """Включает автоширину колонки."""
+        self._debug(
+            "CompositeTable.set_column_auto_width: "
+            f"column={column_key!r}"
+        )
         self._column_layout.setdefault(column_key, {})["width"] = None
         self._column_layout.setdefault(column_key, {})["stretch"] = 1
         self._apply_column_widths()
         self._apply_column_stretch()
+
+    @staticmethod
+    def _width_hint(widget) -> int:
+        """Возвращает ширину sizeHint виджета или его layout."""
+        if widget is None:
+            return 0
+        layout = widget.layout()
+        if layout is not None:
+            return layout.sizeHint().width()
+        return widget.sizeHint().width()
+
+    def _on_rows_horizontal_scroll(self, value: int) -> None:
+        """Синхронизирует горизонтальный скролл заголовка."""
+        if self._header_scroll is None:
+            return
+        self._header_scroll.horizontalScrollBar().setValue(value)
+
+    def _on_rows_horizontal_range_changed(self, minimum, maximum) -> None:
+        """Синхронизирует заголовок при изменении диапазона."""
+        if self._rows_scroll is None:
+            return
+        self._on_rows_horizontal_scroll(
+            self._rows_scroll.horizontalScrollBar().value(),
+        )
+
+    def _on_rows_scroll_range_changed(self, minimum, maximum) -> None:
+        """Реакция на изменение диапазона вертикального скролла."""
+        self._update_header_scrollbar_spacer()
+
+    def _update_header_scrollbar_spacer(self) -> None:
+        """Синхронизирует правый спейсер заголовка.
+
+        Роль:
+            Когда у вертикального скролла строк появляется полоса,
+            заголовок резервирует такую же ширину справа. Колонки
+            остаются выровненными.
+        """
+        spacer = self._header_scrollbar_spacer
+        if spacer is None or self._rows_scroll is None:
+            return
+
+        bar = self._rows_scroll.verticalScrollBar()
+        if bar.maximum() > bar.minimum():
+            width = bar.sizeHint().width()
+        else:
+            width = 0
+
+        spacer.setFixedWidth(width)
+        spacer.setVisible(width > 0)
+        self._update_content_min_width()
+
+    def _update_content_min_width(self) -> None:
+        """Выставляет минимальную ширину контента строк и заголовка.
+
+        Роль:
+            Ширина строк равна самой широкой строке. Ширина
+            заголовка равна ширине строк плюс ширина вертикального
+            скроллбара, если он виден. Горизонтальные диапазоны
+            строк и заголовка совпадают.
+        """
+        if self._content_widget is None:
+            return
+
+        rows_width = self._width_hint(self._content_widget)
+        self._content_widget.setMinimumWidth(rows_width)
+
+        spacer_width = 0
+        if self._header_scrollbar_spacer is not None:
+            spacer_width = self._header_scrollbar_spacer.width()
+
+        header_width = max(
+            self._width_hint(self._header_row),
+            rows_width + spacer_width,
+        )
+        if self._header_content is not None:
+            self._header_content.setMinimumWidth(header_width)
+
+        if self._rows_scroll is not None:
+            self._on_rows_horizontal_scroll(
+                self._rows_scroll.horizontalScrollBar().value(),
+            )
+
+    def _apply_fit_content_widths(self) -> None:
+        """Считает ширину колонок с fit_content по ячейкам.
+
+        Роль:
+            Для колонки с fit_content ширина равна самой
+            широкой ячейке плюс левый и правый отступы
+            контейнера. Заголовок получает ту же ширину.
+        """
+        for column in self._columns:
+            key = column["key"]
+            col_settings = self._column_settings(column)
+            if not col_settings.get("fit_content", False):
+                continue
+
+            width = 0
+            for record in self._row_records:
+                cell = record["cells"].get(key)
+                container = record["containers"].get(key)
+                if cell is None or container is None:
+                    continue
+                layout = container.layout()
+                margins = (
+                    layout.contentsMargins()
+                    if layout is not None else None
+                )
+                extra = 0
+                if margins is not None:
+                    extra = margins.left() + margins.right()
+                cell_width = cell.sizeHint().width()
+                if cell.minimumWidth() == cell.maximumWidth():
+                    cell_width = cell.minimumWidth()
+                width = max(
+                    width,
+                    cell_width + extra,
+                )
+
+            self._column_layout.setdefault(key, {})["width"] = (
+                width if width > 0 else None
+            )
 
     def _apply_column_widths(self) -> None:
         """Применяет ширины к заголовкам и строкам."""
@@ -1014,6 +1371,8 @@ class CompositeTable(QWidget):
                 else:
                     container.setMinimumWidth(0)
                     container.setMaximumWidth(16777215)
+
+        self._update_content_min_width()
 
     def _apply_column_stretch(self) -> None:
         """Применяет stretch к заголовку и строкам."""
@@ -1072,6 +1431,10 @@ class CompositeTable(QWidget):
             row_key — ключ строки.
             modifiers — модификаторы события мыши.
         """
+        self._debug(
+            "CompositeTable._handle_row_selection: "
+            f"row_key={row_key!r}"
+        )
         mode = self.settings.get("selection_mode", "none")
         if mode == "none":
             return
@@ -1099,6 +1462,14 @@ class CompositeTable(QWidget):
             f"{ColorCalculator.to_str(style.border_color)}"
         )
 
+    @staticmethod
+    def _style_kwargs(widget) -> dict:
+        """Возвращает сохранённые параметры стиля виджета."""
+        kwargs = getattr(widget, "_style_kwargs", None)
+        if isinstance(kwargs, dict):
+            return kwargs
+        return {}
+
     def _apply_cell_style(self, widget) -> None:
         """Применяет ElementStyle к виджету ячейки.
 
@@ -1119,6 +1490,7 @@ class CompositeTable(QWidget):
             widget, self._bg_color, self._catalog, self._logger,
         )
         border = self._border_css(style)
+        kwargs = CompositeTable._style_kwargs(widget)
 
         apply_method = getattr(widget, "apply_element_style", None)
         if callable(apply_method):
@@ -1128,14 +1500,29 @@ class CompositeTable(QWidget):
         if isinstance(widget, QLabel):
             WidgetStyle.apply_label(
                 widget, style.bg_color, style.text_color,
+                padding=kwargs.get("padding", "1px"),
                 border=border, border_radius=style.border_radius,
+                font_size=kwargs.get("font_size"),
+                font_family=kwargs.get("font_family"),
+                font_weight=kwargs.get("font_weight"),
+                extra_style=kwargs.get("extra_style", ""),
             )
             return
 
         if isinstance(widget, QPushButton):
             WidgetStyle.apply_button(
                 widget, style.bg_color, style.text_color,
-                border=border, border_radius=style.border_radius,
+                padding=kwargs.get("padding", "8px 16px"),
+                border_radius=style.border_radius,
+                border=border,
+                font_size=kwargs.get("font_size"),
+                font_family=kwargs.get("font_family"),
+                font_weight=kwargs.get("font_weight"),
+                alignment=kwargs.get("alignment"),
+                hover_color=kwargs.get("hover_color"),
+                pressed_color=kwargs.get("pressed_color"),
+                disabled_color=kwargs.get("disabled_color"),
+                extra_style=kwargs.get("extra_style", ""),
             )
             return
 
@@ -1143,6 +1530,10 @@ class CompositeTable(QWidget):
             WidgetStyle.apply_line_edit(
                 widget, style.bg_color, style.text_color,
                 border=border, border_radius=style.border_radius,
+                padding=kwargs.get("padding", "3px"),
+                font_size=kwargs.get("font_size"),
+                font_family=kwargs.get("font_family"),
+                extra_style=kwargs.get("extra_style", ""),
             )
             return
 
@@ -1150,6 +1541,9 @@ class CompositeTable(QWidget):
             WidgetStyle.apply_text_edit(
                 widget, style.bg_color, style.text_color,
                 border=border, border_radius=style.border_radius,
+                padding=kwargs.get("padding", "5px"),
+                font_size=kwargs.get("font_size"),
+                extra_style=kwargs.get("extra_style", ""),
             )
             return
 
@@ -1157,6 +1551,9 @@ class CompositeTable(QWidget):
             WidgetStyle.apply_spin_box(
                 widget, style.bg_color, style.text_color,
                 border=border, border_radius=style.border_radius,
+                padding=kwargs.get("padding", "4px"),
+                font_size=kwargs.get("font_size"),
+                extra_style=kwargs.get("extra_style", ""),
             )
             return
 
@@ -1164,6 +1561,9 @@ class CompositeTable(QWidget):
             WidgetStyle.apply_date_edit(
                 widget, style.bg_color, style.text_color,
                 border=border, border_radius=style.border_radius,
+                padding=kwargs.get("padding", "4px"),
+                font_size=kwargs.get("font_size"),
+                extra_style=kwargs.get("extra_style", ""),
             )
             return
 
@@ -1171,6 +1571,9 @@ class CompositeTable(QWidget):
             WidgetStyle.apply_datetime_edit(
                 widget, style.bg_color, style.text_color,
                 border=border, border_radius=style.border_radius,
+                padding=kwargs.get("padding", "4px"),
+                font_size=kwargs.get("font_size"),
+                extra_style=kwargs.get("extra_style", ""),
             )
             return
 
@@ -1178,14 +1581,21 @@ class CompositeTable(QWidget):
             WidgetStyle.apply_combo_box(
                 widget, style.bg_color, style.text_color,
                 border=border, border_radius=style.border_radius,
+                padding=kwargs.get("padding", "3px"),
+                font_size=kwargs.get("font_size"),
+                font_family=kwargs.get("font_family"),
+                extra_style=kwargs.get("extra_style", ""),
             )
             return
 
+        if not widget.objectName():
+            widget.setObjectName(
+                f"composite_table_cell_{id(widget)}"
+            )
         WidgetStyle.apply_panel(
             widget, style.bg_color,
             border=border, border_radius=style.border_radius,
         )
-
     def _apply_selection_styles(self) -> None:
         """Применяет фон к строкам по состоянию выделения."""
         normal_bg = (0, 0, 0, 0)

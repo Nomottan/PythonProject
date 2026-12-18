@@ -104,6 +104,8 @@ class SellsFBSWindow(BaseServiceWindow):
             title="Списание проданных КИЗов",
             log_manager_v2=log_manager_v2,
         )
+        if self.target_dir:
+            self.set_status("Загрузите отчёты для обработки")
 
         # ---------- СОСТОЯНИЕ ----------
         self._resolver_context_map: dict = {}
@@ -224,9 +226,7 @@ class SellsFBSWindow(BaseServiceWindow):
             title="Выберите файлы",
             filter="Excel (*.xlsx *.xls)",
             list_widget=self.list_files,
-            on_success=lambda added: self.set_info(
-                f"Добавлено {len(added)} файлов"
-            ),
+            on_success=self._on_files_selected,
         )
 
     @log_button_action("btn_prepare", "Ошибка в on_prepare: {e}")
@@ -333,6 +333,25 @@ class SellsFBSWindow(BaseServiceWindow):
             main_config=self.main_window.main_config,
         )
         window.exec()
+
+    # ============================================================
+    # ПРИВАТНЫЕ МЕТОДЫ: ФАЙЛЫ
+    # ============================================================
+
+    def _on_files_selected(self, added) -> None:
+        """Реакция на выбор входных файлов.
+
+        Вход:
+            added — список добавленных путей.
+        Выход: нет.
+
+        Роль: ставит статус-подсказку о готовности к подготовке
+              и пишет в info, сколько файлов добавлено.
+        """
+        self.set_status(
+            "Отчёты загружены, можно переходить к подготовке"
+        )
+        self.set_info(f"Добавлено {len(added)} файлов")
 
         # ============================================================
         # ПРИВАТНЫЕ МЕТОДЫ: ОБВЯЗКА ПРОВЕРКИ

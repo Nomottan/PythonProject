@@ -421,14 +421,6 @@ class SalesXmlGenerator:
                         f"{file_path.name}: XML не создан ({e})"
                     )
                 continue
-
-        if logger is not None:
-            logger.info(
-                f"\nXML по файлам продаж: создано "
-                f"{stats['files_created']} из {stats['files_total']}, "
-                f"пропущено {stats['files_skipped']}, "
-                f"позиций {stats['items_total']}"
-            )
         return stats
 
     # ---------- Служебное ---------

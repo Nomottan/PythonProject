@@ -17,7 +17,7 @@
 """
 
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Optional
 
 from models.upd_xml_file_models import FileProcessItem, FileProcessResult
@@ -260,8 +260,19 @@ class UpdXmlFileUtils:
                     default_vat: Optional[int] = None) -> tuple:
         """Нормализует НДС из ячейки.
 
+        Вход:
+            raw_value — значение ячейки: 5, "5", "5%", 0.05,
+                        "Без НДС" и т.п.
+            default_vat — ставка по умолчанию.
+
         Выход:
             (vat_rate, is_valid).
+
+        Роль:
+            Поддерживает Excel-проценты: 0.05 → 5, 0.20 → 20.
+            Если в строке есть «%», значение не умножается.
+            0 и 0.0 трактуются как «Без НДС».
+            Некорректное значение → (None, False).
         """
         if raw_value is None:
             return default_vat, True
@@ -273,20 +284,32 @@ class UpdXmlFileUtils:
         if "без" in text and "ндс" in text:
             return None, True
 
+        has_percent = "%" in text
         cleaned = (
             text.replace("%", "")
             .replace("ндс", "")
+            .replace("\xa0", "")
+            .replace(" ", "")
             .replace(",", ".")
             .strip()
         )
-        try:
-            value = int(float(cleaned))
-        except (TypeError, ValueError):
-            return default_vat, False
+        value = NumberParser.to_decimal(cleaned)
+        if value is None:
+            return None, False
 
-        if value in cls.ALLOWED_VAT_RATES:
-            return value, True
-        return default_vat, False
+        if value == 0:
+            return None, True
+
+        if not has_percent and Decimal("0") < value < Decimal("1"):
+            value = value * Decimal("100")
+
+        if value != value.to_integral_value():
+            return None, False
+
+        rate = int(value)
+        if rate in cls.ALLOWED_VAT_RATES:
+            return rate, True
+        return None, False
 
     # ---------- Цена ----------
 
@@ -297,22 +320,13 @@ class UpdXmlFileUtils:
 
     @staticmethod
     def to_decimal(value) -> Optional[Decimal]:
-        """Приводит значение к Decimal или None."""
-        if value is None:
-            return None
-        if isinstance(value, Decimal):
-            return value
-        try:
-            text = (
-                str(value).strip()
-                .replace(",", ".")
-                .replace(" ", "")
-            )
-            if not text:
-                return None
-            return Decimal(text)
-        except (InvalidOperation, ValueError, TypeError):
-            return None
+        """Приводит значение к Decimal или None.
+
+        Роль:
+            Делегирует в NumberParser.to_decimal, чтобы не
+            дублировать разбор разделителей.
+        """
+        return NumberParser.to_decimal(value)
 
     @classmethod
     def resolve_group_price(cls, group_rows, columns: dict,
@@ -588,3 +602,87 @@ class UpdXmlFileUtils:
             total_price=total_price,
             source_file=source_file,
         )
+
+    @classmethod
+    def collect_item_errors(cls, items: list) -> list:
+        """Возвращает ошибки по позициям.
+
+        Вход:
+            items — list[FileProcessItem].
+
+        Выход:
+            list[str] с описанием ошибок.
+
+        Роль:
+            Проверяет обязательные поля и отрицательные значения.
+            Нулевая цена не ошибка: она означает «не задано»
+            и заменяется fallback до сохранения.
+        """
+        errors = []
+        for index, item in enumerate(items, start=1):
+            name = str(item.name or "").strip()
+            article = str(item.article or "").strip()
+            if not article:
+                errors.append(
+                    f"Позиция {index}: не заполнен артикул"
+                )
+            if not name:
+                errors.append(
+                    f"Позиция {index}: не заполнено наименование"
+                )
+            price = cls.to_decimal(item.price)
+            if price is not None and price < 0:
+                errors.append(
+                    f"Позиция {index}: отрицательная цена"
+                )
+            quantity = cls.to_decimal(item.quantity)
+            if quantity is not None and quantity < 0:
+                errors.append(
+                    f"Позиция {index}: отрицательное количество"
+                )
+        return errors
+
+    @classmethod
+    def build_summary(cls, items: list) -> dict:
+        """Собирает сводку по позициям для окна обработки.
+
+        Вход:
+            items — list[FileProcessItem].
+
+        Выход:
+            dict:
+                positions — количество позиций;
+                unique_names — количество уникальных наименований;
+                kizs — общее количество КИЗов;
+                quantity — суммарное количество;
+                sum — суммарная стоимость;
+                errors — список ошибок.
+        """
+        names = {
+            TextUtils.normalize(item.name)
+            for item in items
+            if str(item.name or "").strip()
+        }
+        total_quantity = Decimal("0")
+        total_sum = Decimal("0")
+        total_kizs = 0
+
+        for item in items:
+            quantity = cls.to_decimal(item.quantity)
+            if quantity is None:
+                quantity = Decimal("0")
+            price = cls.to_decimal(item.price)
+            if price is None or price < 0:
+                price = Decimal("0")
+            total_quantity += quantity
+            total_sum += price * quantity
+            total_kizs += len(item.kizs or [])
+
+        return {
+            "positions": len(items),
+            "unique_names": len(names),
+            "kizs": total_kizs,
+            "quantity": total_quantity,
+            "sum": total_sum,
+            "errors": cls.collect_item_errors(items),
+        }

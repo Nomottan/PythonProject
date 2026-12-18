@@ -1,5 +1,5 @@
 from PySide6.QtWidgets import (
-    QHBoxLayout, QDialogButtonBox, QApplication,
+    QHBoxLayout, QDialogButtonBox, QApplication, QDialog,
 )
 from PySide6.QtCore import Qt, QEvent
 
@@ -68,30 +68,51 @@ class MessageDialog(BaseMessageDialog):
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
         btn_bg = self._calc_button_bg()
-        for btn_text, role in self._buttons:
+        for button in self._buttons:
+            btn_text = button[0]
+            role = button[1]
+            match len(button):
+                case 2:
+                    match role:
+                        case QDialogButtonBox.RejectRole:
+                            result_code = QDialog.Rejected
+                        case _:
+                            result_code = QDialog.Accepted
+                case 1:
+                    match role:
+                        case QDialogButtonBox.RejectRole:
+                            result_code = QDialog.Rejected
+                        case _:
+                            result_code = QDialog.Accepted
+                case _:
+                    result_code = button[2]
+
             btn = ButtonFactory.create_button(
                 self, btn_text, bg_color=btn_bg,
                 padding="8px 20px", border_radius=5,
             )
-            # Замыкаем роль через параметр по умолчанию — иначе lambda
-            # поймает последнее значение из цикла.
+            # Замыкаем код результата через параметр по умолчанию —
+            # иначе lambda поймает последнее значение из цикла.
             btn.clicked.connect(
-                lambda checked=False, r=role: self._on_button_clicked(r)
+                lambda checked=False, c=result_code:
+                self._on_button_clicked(c)
             )
             btn_layout.addWidget(btn)
         btn_layout.addStretch()
         layout.addLayout(btn_layout)
 
-    def _on_button_clicked(self, role) -> None:
+    def _on_button_clicked(self, result_code) -> None:
         """Обработка нажатия кнопки.
 
-        Вход: role — роль из QDialogButtonBox.
-        Роль: RejectRole → reject(), остальные → accept().
+        Вход:
+            result_code — код результата QDialog.
+
+        Роль:
+            Закрывает диалог с переданным кодом. Для стандартных
+            кнопок это QDialog.Accepted / QDialog.Rejected,
+            для кастомных кнопок — код варианта.
         """
-        if role == QDialogButtonBox.RejectRole:
-            self.reject()
-        else:
-            self.accept()
+        self.done(result_code)
 
     # ---------- Статические фабрики ----------
 
@@ -119,6 +140,33 @@ class MessageDialog(BaseMessageDialog):
         return MessageDialog.question(
             parent, text, bg_color, buttons, title_text, min_size
         )
+
+    @staticmethod
+    def choice(parent, text, options, bg_color=None,
+               title_text=None, min_size=None) -> int:
+        """Диалог выбора с произвольными кнопками.
+
+        Вход:
+            parent — родитель.
+            text — текст диалога.
+            options — список (текст_кнопки, код_результата).
+            bg_color, title_text, min_size — как в question.
+
+        Выход:
+            Код результата выбранной кнопки.
+
+        Роль:
+            Для сценария «Дополнить / Заменить / Отменить».
+            Каждая кнопка возвращает свой код через QDialog.done().
+        """
+        buttons = [
+            (btn_text, QDialogButtonBox.ActionRole, result_code)
+            for btn_text, result_code in options
+        ]
+        dialog = MessageDialog(
+            parent, text, buttons, title_text, bg_color, min_size
+        )
+        return dialog.exec()
 
 
 class NotificationDialog(BaseMessageDialog):

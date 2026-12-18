@@ -171,6 +171,14 @@ class LabelFactory:
             lbl, bg_color, text_color, padding, border_radius, border,
             font_size, font_family, font_weight, extra_style=extra_style,
         )
+        lbl._style_kwargs = {
+            "padding": padding,
+            "font_size": font_size,
+            "font_family": font_family,
+            "font_weight": font_weight,
+            "text_color": text_color,
+            "extra_style": extra_style,
+        }
         return lbl
 
     @staticmethod

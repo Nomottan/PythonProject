@@ -81,6 +81,91 @@ class LoggerV2:
         if self._debug_enabled:
             self._emit(Severity.LOW, Channel.DEBUG_FILE, msg)
 
+    def fanout(self, msg: str, *channels: Channel,
+               separator: bool = False) -> None:
+        """Отправляет одно сообщение в несколько каналов.
+
+        Вход:
+            msg — текст сообщения.
+            channels — каналы (Channel), порядок сохраняется.
+                       Channel.ERROR_FILE не поддерживается:
+                       critical требует can_influence и вызывается
+                       напрямую.
+            separator — оформить сообщение баннером "=" * 20.
+                        Действует только для REPORT и INFO_LOG;
+                        в STATUS, NOTIFICATION, WARNING_FILE и
+                        DEBUG_FILE уходит голый текст. Пустой msg
+                        даёт просто линию "=" * 20.
+
+        Роль: единая точка дублирующего логирования — одно и то же
+              сообщение в info + report, status + report и т.п.
+              На каждый канал создаётся отдельная запись через
+              соответствующий метод.
+        """
+        banner = msg
+        if separator:
+            divider = "=" * 20
+            banner = f"{divider} {msg} {divider}" if msg else divider*2
+        for channel in channels:
+            text = msg
+            if separator and channel in (
+                Channel.REPORT, Channel.INFO_LOG,
+            ):
+                text = banner
+            match channel:
+                case Channel.STATUS:
+                    self.status(text)
+                case Channel.INFO_LOG:
+                    self.info(text)
+                case Channel.REPORT:
+                    self.report(text)
+                case Channel.NOTIFICATION:
+                    self.notify(text)
+                case Channel.WARNING_FILE:
+                    self.warning(text)
+                case Channel.DEBUG_FILE:
+                    self.debug(text)
+
+    def line(self, text: str | None, *channels: Channel,
+             indent: int = 0) -> None:
+        """Пишет строку с отступом, если text не None.
+
+        Вход:
+            text — текст строки; None → ничего не делает.
+            channels — каналы (Channel), порядок сохраняется.
+            indent — отступ в пробелах (по умолчанию 0).
+
+        Роль: адаптер для Stats.result() — None означает «значение
+              пустое, строку не выводим».
+        """
+        if text is None:
+            return
+        self.fanout(" " * indent + text, *channels)
+
+    def lines(self, texts, *channels: Channel,
+              indent: int = 0, title: str | None = None) -> None:
+        """Пишет несколько строк одним сообщением.
+
+        Вход:
+            texts — iterable строк; None-элементы отбрасываются.
+            channels — каналы (Channel), порядок сохраняется.
+            indent — отступ в пробелах для каждой строки
+                     (title — без отступа).
+            title — заголовок блока; печатается, только если есть
+                    хотя бы одна строка.
+
+        Роль: единый вывод блока — заголовок + непустые строки;
+              пустой блок не печатается.
+        """
+        rows = [
+            " " * indent + text for text in texts if text is not None
+        ]
+        if not rows:
+            return
+        if title:
+            rows.insert(0, title)
+        self.fanout("\n".join(rows), *channels)
+
     # ---------- Внутренние ----------
 
     def _emit(self, severity: Severity, channel: Channel,

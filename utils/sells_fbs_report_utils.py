@@ -55,6 +55,10 @@ class MpReportData:
         sold_records — {full_kiz: "DD-MM-YYYY"} — дата продажи,
                        которую нужно записать в used_kiz.json после
                        ИТОГ. Ключ — полный КИЗ, как в full_kizs.
+        skipped_details — список отсеянных «продано ранее»:
+                          [{"kiz": full_kiz,
+                            "existing_sold": ..., "existing_return": ...,
+                            "sale_date": ...}].
     """
     seller: "Seller"
     added: int
@@ -67,6 +71,7 @@ class MpReportData:
     skipped_by_type: dict
     kiz_dates: dict
     sold_records: dict
+    skipped_details: list
 
 @dataclass
 class MpReadResult:
@@ -124,11 +129,13 @@ class FileTypeDetector:
             return None
         try:
             n = len(wb.sheetnames)
-            if n == 1:
-                return "ozon"
-            if n > 5:
-                return "wh"
-            return "wb"
+            match n:
+                case 1:
+                    return "ozon"
+                case _ if n > 5:
+                    return "wh"
+                case _:
+                    return "wb"
         finally:
             try:
                 wb.close()
@@ -137,16 +144,14 @@ class FileTypeDetector:
 
     @staticmethod
     def detect_all(files, logger) -> dict:
-        """Определяет типы файлов и логирует сводку.
-
-        Вход:
-            files — список путей.
-            logger — LoggerV2.
-
-        Выход:
-            dict {path: "wb"|"ozon"|"wh"|None}.
-
+        """
         Роль:
+            Сводка пишется и в report (для log_подготовка.txt),
+            и в info (для общего отчёта). Каждый файл опознаётся
+            независимо: если один detect упадёт с исключением —
+            остальные продолжат, файл пойдёт как None.
+            Перед опознанием каждого файла ставится статус
+            «Опознание: {имя файла}».:
             Сводка пишется и в report (для log_подготовка.txt),
             и в info (для общего отчёта). Каждый файл опознаётся
             независимо: если один detect упадёт с исключением —
@@ -154,6 +159,7 @@ class FileTypeDetector:
         """
         result: dict = {}
         for path in files:
+            logger.status(f"Опознание: {Path(path).name}")
             try:
                 result[path] = FileTypeDetector.detect(path)
             except Exception as e:
@@ -376,7 +382,8 @@ class BaseMpReportReader:
             dict с ключами:
                 added, skipped_dup, skipped_no_return,
                 skipped_date_before_return, prices, full_kizs,
-                total_unique, kiz_dates, sold_records.
+                total_unique, kiz_dates, sold_records,
+                skipped_details.
         """
         added = 0
         skipped_dup = 0
@@ -386,6 +393,7 @@ class BaseMpReportReader:
         full_kizs: set = set()
         kiz_dates: dict = {}
         sold_records: dict = {}
+        skipped_details: list = []
 
         for storage_kiz, _entries in occurrences.items():
             def key_func(entry):
@@ -404,24 +412,36 @@ class BaseMpReportReader:
             evaluation = kiz_validator.evaluate_for_sale(
                 storage_kiz, sale_date_str,
             )
-            result = evaluation.result
 
-            if result == ValidationResult.ADDED:
-                full_kizs.add(chosen.full_kiz)
-                added += 1
-                if cls.COLLECT_PRICES and chosen.price is not None:
-                    prices[storage_kiz] = int(chosen.price)
-                kiz_dates[chosen.full_kiz] = (
-                    cls._normalize_kiz_date_to_dotted(
-                        chosen.sale_date_str
+            match evaluation.result:
+                case ValidationResult.ADDED:
+                    full_kizs.add(chosen.full_kiz)
+                    added += 1
+                    if cls.COLLECT_PRICES and chosen.price is not None:
+                        prices[storage_kiz] = int(chosen.price)
+                    kiz_dates[chosen.full_kiz] = (
+                        cls._normalize_kiz_date_to_dotted(
+                            chosen.sale_date_str
+                        )
                     )
-                )
-                if evaluation.sold_date is not None:
-                    sold_records[chosen.full_kiz] = evaluation.sold_date
-            elif result == ValidationResult.SKIPPED_NO_RETURN:
-                skipped_no_return += 1
-            elif result == ValidationResult.SKIPPED_DATE_BEFORE_RETURN:
-                skipped_date_before_return += 1
+                    if evaluation.sold_date is not None:
+                        sold_records[chosen.full_kiz] = evaluation.sold_date
+                case ValidationResult.SKIPPED_NO_RETURN:
+                    skipped_no_return += 1
+                    skipped_details.append({
+                        "kiz": chosen.full_kiz,
+                        "existing_sold": evaluation.existing_sold,
+                        "existing_return": evaluation.existing_return,
+                        "sale_date": evaluation.sale_date,
+                    })
+                case ValidationResult.SKIPPED_DATE_BEFORE_RETURN:
+                    skipped_date_before_return += 1
+                    skipped_details.append({
+                        "kiz": chosen.full_kiz,
+                        "existing_sold": evaluation.existing_sold,
+                        "existing_return": evaluation.existing_return,
+                        "sale_date": evaluation.sale_date,
+                    })
 
         total_unique = (
             added + skipped_no_return + skipped_date_before_return
@@ -443,6 +463,7 @@ class BaseMpReportReader:
             "total_unique": total_unique,
             "kiz_dates": kiz_dates,
             "sold_records": sold_records,
+            "skipped_details": skipped_details,
         }
 
     @classmethod
@@ -485,17 +506,25 @@ class BaseMpReportReader:
             skipped_by_type=skipped_by_type,
             kiz_dates=result_dict["kiz_dates"],
             sold_records=result_dict["sold_records"],
+            skipped_details=result_dict["skipped_details"],
         )
 
     @classmethod
     def _log_stats(cls, logger, report_path, stats) -> None:
         """Финальный info-лог со статистикой KizUtils."""
-        logger.info(
-            f"\n{Path(report_path).name}: \n    успешно {stats['processed']}\n "
-            f"    отброшено коротких {stats['dropped_short']}\n"
-            f"    без '01' {stats['dropped_no_01']}\n"
-            f"    транслитерировано {stats['transliterated']}"
-        )
+        lines = [f"\n{Path(report_path).name}: "]
+        lines.append(f"    успешно {stats['processed']}")
+        if stats["dropped_short"]:
+            lines.append(
+                f"    отброшено коротких {stats['dropped_short']}"
+            )
+        if stats["dropped_no_01"]:
+            lines.append(f"    без '01' {stats['dropped_no_01']}")
+        if stats["transliterated"]:
+            lines.append(
+                f"    транслитерировано {stats['transliterated']}"
+            )
+        logger.info("\n".join(lines))
 
 class WarehouseReportReader(BaseMpReportReader):
     """Читатель разбитых складских отчётов «Отчёт_склада_*».
@@ -703,8 +732,8 @@ class WarehouseReportWriter:
 
         Выход:
             dict {"created", "appended", "skipped_garbage",
-            "written_unknown", "written_returns"}. При
-            неоткрывшемся исходнике — все нули.
+            "written_unknown", "written_returns", "files"}. При
+            неоткрывшемся исходнике — все нули, "files" пуст.
 
         Роль:
             Для каждого листа выбирает цель:
@@ -727,6 +756,7 @@ class WarehouseReportWriter:
             "skipped_garbage": 0,
             "written_unknown": 0,
             "written_returns": 0,
+            "files": [],
         }
 
         wb = WorkbookOpener.open(
@@ -759,21 +789,19 @@ class WarehouseReportWriter:
                     continue
 
                 # Определение цели.
-                if decision is None:
-                    if seller is not None:
+                match decision:
+                    case None if seller is not None:
                         target_name = seller.name
-                    else:
+                    case None:
                         # Защита: scan такие листы не должен
                         # пропускать, но не падаем.
                         continue
-                else:
-                    kind, value = decision
-                    if kind == "seller":
+                    case ("seller", value):
                         target_name = value
-                    elif kind == "garbage":
+                    case ("garbage", _):
                         stats["skipped_garbage"] += 1
                         continue
-                    elif kind == "unknown":
+                    case ("unknown", _):
                         safe_sheet = TextUtils.sanitize_filename(
                             sheet_name,
                         )
@@ -788,14 +816,18 @@ class WarehouseReportWriter:
                             sheet_name="Склад", logger=logger,
                         )
                         stats["written_unknown"] += 1
+                        if unknown_name not in stats["files"]:
+                            stats["files"].append(unknown_name)
                         continue
-                    elif kind == "returns":
+                    case ("returns", _):
                         ReturnsTxtWriter.append_cells(
                             cells, returns_txt_path, logger,
                         )
                         stats["written_returns"] += 1
+                        if returns_txt_path.name not in stats["files"]:
+                            stats["files"].append(returns_txt_path.name)
                         continue
-                    else:
+                    case _:
                         # Неизвестный kind — защита, пропуск.
                         continue
 
@@ -818,6 +850,8 @@ class WarehouseReportWriter:
                         sheet_name="Склад", logger=logger,
                     )
                     stats["created"] += 1
+                if file_name not in stats["files"]:
+                    stats["files"].append(file_name)
         finally:
             try:
                 wb.close()

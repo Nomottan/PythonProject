@@ -96,6 +96,7 @@ class UpdXMLWindow(BaseServiceWindow):
             vat_rate=None,
         )
         self._file_result = None
+        self._file_processing_state = {}
         self._generation_result = None
         self.work_dir = None
         self.log_dir = None
@@ -489,7 +490,6 @@ class UpdXMLWindow(BaseServiceWindow):
             self.set_status("Сначала выберите рабочую папку")
             return
 
-        self._file_result = None
         default_vat = (
             self._additional_result.vat_rate
             if self._additional_result is not None else None
@@ -499,10 +499,11 @@ class UpdXMLWindow(BaseServiceWindow):
 
         dialog = UpdXmlFileProcessorWindow(
             self,
-            file_path="",
+            file_path=self._file_processing_state.get("file_path", ""),
             default_vat=default_vat,
             log_manager_v2=self.log_manager_v2,
             info_callback=self.set_info,
+            state=self._file_processing_state,
         )
         dialog_code = dialog.exec()
         if self.logger:
@@ -521,6 +522,9 @@ class UpdXMLWindow(BaseServiceWindow):
             return
 
         self._file_result = result
+        self._file_processing_state["result"] = result
+        if getattr(dialog, "file_path", ""):
+            self._file_processing_state["file_path"] = dialog.file_path
         self.set_status("Данные из файла подготовлены")
 
     def _on_generate_clicked(self) -> None:
@@ -763,7 +767,11 @@ class UpdXMLWindow(BaseServiceWindow):
 
         source_items = getattr(self._file_result, "items", []) or []
         items = []
+        skipped = 0
         for item in source_items:
+            if item.quantity is None or item.quantity <= 0:
+                skipped += 1
+                continue
             items.append(
                 DocumentAdapters.item_from_file_process(
                     item, logger=self.logger,
@@ -772,7 +780,8 @@ class UpdXMLWindow(BaseServiceWindow):
         if self.logger:
             self.logger.debug(
                 "UpdXMLWindow._build_document_items: "
-                f"вход={len(source_items)}, выход={len(items)}"
+                f"вход={len(source_items)}, выход={len(items)}, "
+                f"пропущено_нулевых={skipped}"
             )
         return items
 

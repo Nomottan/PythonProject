@@ -88,6 +88,31 @@ class ButtonFactory:
             widget._explicit_colors = data
 
     @staticmethod
+    def _interpret_size(size):
+        """Приводит размер к кортежу (w, h).
+
+        Вход:
+            size — None, int или (w, h).
+
+        Выход:
+            None или (w, h).
+        """
+        if size is None:
+            return None
+        if isinstance(size, int):
+            return (size, size)
+        if isinstance(size, (tuple, list)):
+            if len(size) != 2:
+                raise ValueError(
+                    "ButtonFactory: размер должен быть int или (w, h)"
+                )
+            return (int(size[0]), int(size[1]))
+        raise ValueError(
+            "ButtonFactory: размер должен быть int или (w, h)"
+        )
+
+
+    @staticmethod
     def create_button(parent, text, bg_color=None, text_color=None,
                       padding="8px 16px", fixed_size=None, alignment=None,
                       object_name=None, cursor_shape=None, border_radius=5,
@@ -139,6 +164,9 @@ class ButtonFactory:
             btn.setCursor(cursor_shape)
         if tooltip:
             btn.setToolTip(tooltip)
+        fixed_size = ButtonFactory._interpret_size(fixed_size)
+        min_size = ButtonFactory._interpret_size(min_size)
+        max_size = ButtonFactory._interpret_size(max_size)
         if min_size:
             btn.setMinimumSize(*min_size)
         if max_size:
@@ -171,6 +199,21 @@ class ButtonFactory:
             font_size, font_family, font_weight, alignment,
             hover_color, pressed_color, disabled_color, extra_style,
         )
+        btn._style_kwargs = {
+            "bg_color": bg_color,
+            "text_color": text_color,
+            "padding": padding,
+            "border_radius": border_radius,
+            "border": border,
+            "font_size": font_size,
+            "font_family": font_family,
+            "font_weight": font_weight,
+            "alignment": alignment,
+            "hover_color": hover_color,
+            "pressed_color": pressed_color,
+            "disabled_color": disabled_color,
+            "extra_style": extra_style,
+        }
         explicit_bg = (
             bg_color
             if original_bg is not None or bg_modifier is not None
@@ -198,6 +241,9 @@ class ButtonFactory:
 
         Выход: QPushButton.
         """
+        size = ButtonFactory._interpret_size(size)
+        if size is None:
+            size = action.size
         if bg_color is None:
             # Берем чистый фон окна (без предварительного осветления)
             parent_bg = WindowStyle.resolve_parent_bg(parent, (63, 63, 63))
@@ -411,6 +457,7 @@ class ButtonFactory:
               задаётся через extra_style — для полупрозрачного
               белого авто-расчёт не подходит.
         """
+        size = ButtonFactory._interpret_size(size)
         if border is None:
             border = (
                 f"1px solid "

@@ -26,6 +26,7 @@ from .handlers_v2 import (
 )
 from .logger_v2 import LoggerV2
 from .manager_v2 import LogManagerV2
+from .stats import Stats
 
 __all__ = [
     "Severity",
@@ -42,4 +43,5 @@ __all__ = [
     "DebugFileHandler",
     "LoggerV2",
     "LogManagerV2",
+    "Stats",
 ]

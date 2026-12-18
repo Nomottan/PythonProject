@@ -250,6 +250,55 @@ class KizUtils:
         return result
 
     @staticmethod
+    def clean_manual_kizs(raw, existing=None):
+        """Очищает ручной ввод КИЗов для диалога.
+
+        Вход:
+            raw — текст правого поля. Может содержать несколько
+                  строк и слипшиеся КИЗы.
+            existing — уже принятые КИЗы (левое поле). Дубликаты
+                       относительно них не возвращаются.
+
+        Выход:
+            (valid, invalid):
+                valid — новые уникальные 31-символьные КИЗы.
+                invalid — строки, из которых не удалось получить
+                          ни одного валидного КИЗа.
+
+        Роль:
+            Единая точка разбора ручного ввода. Кириллица
+            транслитерируется внутри clean_kiz_for_storage.
+            Дубликаты внутри ввода и относительно existing
+            отбрасываются. Строка считается обработанной, если
+            clean_kiz_for_storage вернул хотя бы один КИЗ.
+        """
+        text = str(raw or "").strip()
+        if not text:
+            return [], []
+
+        known = set(existing or ())
+        valid = []
+        invalid = []
+
+        for line in text.splitlines():
+            candidate = line.strip()
+            if not candidate:
+                continue
+
+            cleaned = KizUtils.clean_kiz_for_storage(candidate)
+            if not cleaned:
+                invalid.append(candidate)
+                continue
+
+            for kiz in cleaned:
+                if kiz in known:
+                    continue
+                known.add(kiz)
+                valid.append(kiz)
+
+        return valid, invalid
+
+    @staticmethod
     def is_valid_storage_kiz(kiz: str) -> bool:
         """Проверяет 31-символьный КИЗ по маске хранения.
 

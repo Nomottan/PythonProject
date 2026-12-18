@@ -37,6 +37,12 @@ class SaleEvaluation:
         result — ValidationResult решения.
         sold_date — дата продажи "DD-MM-YYYY", которую нужно
                     записать при ADDED; иначе None.
+        existing_sold — дата продажи из базы (для отсеянных
+                        «продано ранее»); иначе None.
+        existing_return — дата возврата из базы (для отсеянных
+                          «продано ранее», если есть); иначе None.
+        sale_date — дата продажи текущего КИЗа (для отсеянных
+                    «продано ранее»); иначе None.
 
     Роль:
         Возвращается evaluate_for_sale. Позволяет отделить оценку
@@ -44,6 +50,9 @@ class SaleEvaluation:
     """
     result: ValidationResult
     sold_date: Optional[str]
+    existing_sold: Optional[str] = None
+    existing_return: Optional[str] = None
+    sale_date: Optional[str] = None
 
 class KizValidator:
     """Валидатор КИЗов.
@@ -99,7 +108,7 @@ class KizValidator:
         """
         return self.storage.batch()
 
-    def clean_old_entries(self, months: int = 1) -> int:
+    def clean_old_entries(self, months: int = 2) -> int:
         """Очищает старые записи в хранилище.
 
         Вход: months — порог в месяцах.
@@ -109,10 +118,6 @@ class KizValidator:
             Делегирует в KizStorage. Логирование делает сам storage
             (report о результате). Здесь дополнительно не пишем —
             иначе в логе был бы дубль.
-
-        REPLACE: было self.storage._log(f"Очистка старых записей:
-        удалено {deleted} записей.") — убрано, KizStorage пишет это
-        сам в своём report.
         """
         return self.storage.clean_old_entries(months)
 
@@ -215,6 +220,9 @@ class KizValidator:
             return SaleEvaluation(
                 result=ValidationResult.SKIPPED_NO_RETURN,
                 sold_date=None,
+                existing_sold=existing_sold_str,
+                existing_return=None,
+                sale_date=sale_str,
             )
 
         # 4. Есть и продажа, и возврат — сравниваем даты.
@@ -228,6 +236,9 @@ class KizValidator:
             return SaleEvaluation(
                 result=ValidationResult.SKIPPED_DATE_BEFORE_RETURN,
                 sold_date=None,
+                existing_sold=existing_sold_str,
+                existing_return=existing_returned_str,
+                sale_date=sale_str,
             )
 
         if sale_dt > existing_returned_dt:
@@ -246,6 +257,9 @@ class KizValidator:
             return SaleEvaluation(
                 result=ValidationResult.SKIPPED_DATE_BEFORE_RETURN,
                 sold_date=None,
+                existing_sold=existing_sold_str,
+                existing_return=existing_returned_str,
+                sale_date=sale_str,
             )
 
     def apply_sale(self, kiz: str, sold_date: str) -> None:

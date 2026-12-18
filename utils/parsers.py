@@ -12,7 +12,7 @@
 """
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Optional
 import re
 
@@ -299,6 +299,52 @@ class NumberParser(BaseParser):
         try:
             return float(cleaned)
         except (ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def to_decimal(text) -> Optional[Decimal]:
+        """Преобразует строку или число в Decimal.
+
+        Вход:
+            text — строка "1 234,56", int, float, Decimal или None.
+
+        Выход:
+            Decimal или None при ошибке.
+
+        Роль:
+            Единая точка разбора денежных значений без потери
+            точности через float. Поддерживает пробелы,
+            неразрывные пробелы, запятую и точку. Если в строке
+            есть и запятая, и точка — запятая считается
+            разделителем тысяч, точка — десятичным.
+        """
+        if text is None:
+            return None
+        if isinstance(text, bool):
+            return None
+        if isinstance(text, Decimal):
+            return text
+        if isinstance(text, int):
+            return Decimal(text)
+        if isinstance(text, float):
+            return Decimal(str(text))
+
+        cleaned = (
+            str(text).strip()
+            .replace(" ", "")
+            .replace("\xa0", "")
+        )
+        if not cleaned:
+            return None
+
+        if "," in cleaned and "." in cleaned:
+            cleaned = cleaned.replace(",", "")
+        else:
+            cleaned = cleaned.replace(",", ".")
+
+        try:
+            return Decimal(cleaned)
+        except (InvalidOperation, ValueError, TypeError):
             return None
 
     @staticmethod

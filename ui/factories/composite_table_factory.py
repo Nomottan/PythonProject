@@ -66,9 +66,34 @@ class CompositeTableFactory:
             else getattr(parent, "logger", None)
         )
 
-        settings = merged.get("settings") or {}
-        columns = merged.get("columns") or []
+        settings = dict(merged.get("settings") or {})
+        columns = list(merged.get("columns") or [])
         rows = merged.get("rows") or []
+        bg_color = merged.get("bg_color")
+
+        show_delete = bool(settings.get("show_delete_button", False))
+        disposals = settings.get("disposals", "none")
+        if show_delete and disposals != "none":
+            settings["show_undo_button"] = True
+            has_builtin_delete = any(
+                isinstance(column, dict)
+                and column.get("builtin_delete")
+                for column in columns
+            )
+            if not has_builtin_delete:
+                delete_column = {
+                    "key": "__delete__",
+                    "header": "",
+                    "fit_content": True,
+                    "builtin_delete": True,
+                }
+                delete_size = settings.get("delete_button_size")
+                if delete_size is not None:
+                    delete_column["delete_button_size"] = delete_size
+                if disposals == "left":
+                    columns.insert(0, delete_column)
+                else:
+                    columns.append(delete_column)
 
         normalized_columns = CompositeTableFactory.normalize_columns(
             columns,
@@ -87,8 +112,9 @@ class CompositeTableFactory:
                 "columns": normalized_columns,
                 "rows": normalized_rows,
                 "catalog": catalog,
-                "logger": logger,
             },
+            logger=logger,
+            bg_color=bg_color,
         )
 
     @staticmethod
@@ -219,9 +245,10 @@ class CompositeTableFactory:
 
             bg_color из _style_kwargs намеренно не берётся:
             фабрики кладут туда уже resolved-цвет, и таблица
-            перестала бы перекрашивать элементы. text_color,
-            border_color, border_width и border_radius берутся,
-            если они не None.
+            перестала бы перекрашивать элементы. border_radius
+            тоже не берётся: фабрики пишут туда дефолтный радиус,
+            и таблица не смогла бы задать свой. text_color,
+            border_color и border_width берутся, если они не None.
         """
         if widget is None:
             return {}
@@ -252,10 +279,6 @@ class CompositeTableFactory:
         border_width = kwargs.get("border_width")
         if border_width is not None:
             result["border_width"] = border_width
-
-        border_radius = kwargs.get("border_radius")
-        if border_radius is not None:
-            result["border_radius"] = border_radius
 
         return result
 
