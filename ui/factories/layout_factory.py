@@ -548,22 +548,42 @@ class LayoutFactory:
     def create_stacked(parent, widgets, current_index=0,
                        margins=(0, 0, 0, 0), fixed_width=None,
                        fixed_height=None, background_color=None,
-                       object_name=None):
+                       object_name=None, overlay=False):
         """Создаёт контейнер со стеком виджетов.
 
         Вход:
             parent — родительский виджет.
             widgets — список виджетов для стека.
-            current_index — индекс изначально видимого.
+            current_index — индекс текущего виджета.
             margins — отступы.
             fixed_width, fixed_height — фиксированные размеры.
             background_color — цвет фона.
             object_name — objectName.
+            overlay — режим отображения виджетов:
+                      False — виден только текущий виджет.
+                      True — видны все виджеты, текущий
+                             располагается поверх остальных.
 
-        Выход: QWidget с QStackedLayout.
+        Выход:
+            QWidget с QStackedLayout.
 
-        Роль: одновременно виден только один виджет;
-              переключение — через layout.setCurrentIndex().
+        Роль:
+            Создание переключаемых страниц или независимых
+            визуальных слоёв в пределах одной области.
+            Управление текущим виджетом осуществляется
+            через layout.setCurrentIndex().
+
+        Примеры:
+            Переключаемые страницы:
+                LayoutFactory.create_stacked(
+                    parent, [page_a, page_b],
+                )
+
+            Наложение независимых слоёв:
+                LayoutFactory.create_stacked(
+                    parent, [background, foreground],
+                    current_index=1, overlay=True,
+                )
         """
         container = QWidget(parent)
         if object_name:
@@ -571,6 +591,11 @@ class LayoutFactory:
 
         layout = QStackedLayout(container)
         layout.setContentsMargins(*margins)
+
+        if overlay:
+            layout.setStackingMode(
+                QStackedLayout.StackingMode.StackAll
+            )
 
         for w in widgets:
             layout.addWidget(w)

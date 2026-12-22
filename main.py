@@ -71,7 +71,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Помощник")
         self.setGeometry(100, 100, 600, 900)
         self.setMinimumSize(600, 650)
-        self.bg_color = (40, 50, 60, 1)
+        self.bg_color = (30, 50, 70, 1)
 
         # --- Пути ---
         self.paths = PathManager()

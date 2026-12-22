@@ -7,6 +7,8 @@ warning, critical, debug. Каждый метод формирует LogRecordV2
 или нет.
 """
 
+from collections.abc import Iterable
+
 from .enums import Severity, Channel
 from .record_v2 import LogRecordV2
 
@@ -165,6 +167,40 @@ class LoggerV2:
         if title:
             rows.insert(0, title)
         self.fanout("\n".join(rows), *channels)
+
+    def summary(
+            self,
+            text: str | None,
+            texts: Iterable[str | None],
+            *channels: Channel,
+            detail_channels: tuple[Channel, ...] | None = None,
+            indent: int = 2,
+            title: str | None = None,
+    ) -> None:
+        """Выводит основное сообщение и связанную детализацию.
+
+        Вход:
+            text — основное сообщение или None.
+            texts — последовательность строк детализации.
+                    Элементы None пропускаются.
+            channels — каналы основного сообщения.
+            detail_channels — отдельные каналы детализации.
+                              По умолчанию используются channels.
+            indent — отступ строк детализации в пробелах.
+            title — необязательный заголовок детализации.
+
+        Роль: согласованный вывод двух самостоятельных записей
+              посредством line() и lines(). Отсутствие одной части
+              не препятствует выводу другой.
+        """
+        if detail_channels is None:
+            detail_channels = channels
+
+        self.line(text, *channels)
+        self.lines(
+            texts, *detail_channels,
+            indent=indent, title=title,
+        )
 
     # ---------- Внутренние ----------
 

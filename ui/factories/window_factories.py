@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from .button_factory import ButtonFactory, ActionButtonType
 from .element_factory import LabelFactory
+from .layout_factory import LayoutFactory
 from ui.styles import WidgetStyle, WindowStyle
 
 
@@ -47,10 +48,33 @@ class WindowFactory:
                            close_button_color=None,
                            return_layout=True,
                            parent=None):
-        """Настраивает дочернее окно (каркас).
+        """Настраивает каркас дочернего окна.
 
-        Флаги, модальность и геометрия теперь управляются WindowManager.
-        Здесь только создается центральный виджет и кнопка закрытия.
+        Вход:
+            child — настраиваемое окно.
+            title — заголовок окна.
+            bg_color — цвет центрального виджета.
+            close_callback — обработчик кнопки закрытия.
+                             По умолчанию вызывается child.close.
+            close_button — отображать кнопку закрытия.
+            close_button_color — цвет кнопки закрытия.
+            return_layout — возвращать основной layout.
+            parent — родительское окно.
+
+        Выход:
+            Основной QVBoxLayout при return_layout=True,
+            иначе None.
+
+        Роль:
+            Создаёт центральный виджет, основной layout и шапку
+            с независимым расположением заголовка и кнопки закрытия.
+
+            Заголовок центрируется относительно ширины окна.
+            При наличии кнопки закрытия предусматриваются
+            симметричные отступы для предотвращения пересечения.
+
+            Флаги, модальность и геометрия окна управляются
+            через WindowManager.
         """
         child.setWindowTitle(title)
 
@@ -62,25 +86,47 @@ class WindowFactory:
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.setSpacing(8)
 
-        top_layout = QHBoxLayout()
-        top_layout.setContentsMargins(0, 0, 0, 0)
-        top_layout.setSpacing(5)
-
-        top_layout.addStretch()
-        top_layout.addWidget(LabelFactory.create_header_label(child, title))
-        top_layout.addStretch()
+        header_label = LabelFactory.create_header_label(child, title)
+        transparent = (0, 0, 0, 0)
 
         if close_button:
-            if close_button:
-                close_btn = ButtonFactory.create_action_button(
-                    child,
-                    ActionButtonType.DELETE,
-                    close_callback if close_callback else child.close,
-                    bg_color=close_button_color
-                )
-                top_layout.addWidget(close_btn)
+            close_btn = ButtonFactory.create_action_button(
+                child,
+                ActionButtonType.DELETE,
+                close_callback if close_callback else child.close,
+                bg_color=close_button_color,
+            )
 
-        main_layout.addLayout(top_layout)
+            side_margin = close_btn.width() + 5
+
+            title_layer = LayoutFactory.create_row(
+                central, header_label,
+                margins=(side_margin, 0, side_margin, 0),
+                element_alignment=Qt.AlignCenter,
+                background_color=transparent, object_name="headerTitleLayer",
+            )
+
+            button_layer = LayoutFactory.create_row(
+                central, close_btn,
+                element_alignment=Qt.AlignRight | Qt.AlignVCenter,
+                background_color=transparent, object_name="headerButtonLayer",
+            )
+
+            header = LayoutFactory.create_stacked(
+                central,
+                [title_layer, button_layer],
+                current_index=1,
+                overlay=True,
+                background_color=transparent, object_name="headerStack",
+            )
+        else:
+            header = LayoutFactory.create_row(
+                central, header_label,
+                element_alignment=Qt.AlignCenter,
+                background_color=transparent, object_name="headerTitleLayer",
+            )
+
+        main_layout.addWidget(header, 0, Qt.AlignTop)
 
         if return_layout:
             return main_layout

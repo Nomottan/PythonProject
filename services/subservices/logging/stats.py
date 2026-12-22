@@ -12,6 +12,9 @@ Stats — словарь счётчиков и накопителей для л�
     drop() после использования.
 """
 
+from typing import overload
+
+
 class Stats(dict):
     """Словарь счётчиков и накопителей с автосозданием ключей.
 
@@ -21,9 +24,16 @@ class Stats(dict):
         extend(key, values) — расширение списка.
         add_unique(key, value) — set.
         update_set(key, values) — set.update.
-        bucket(key) — вложенный dict.
+        bucket(key, expected=dict) — типизированный накопитель
+                                     dict, list или set.
         drop(key) — удалить одноразовый ключ.
-        result(key, label=0) — «подпись: значение» или None.
+        result(key, label=0) — форматирование одного показателя.
+        results(*keys) — форматирование нескольких показателей.
+        total(*keys) — сумма числовых показателей.
+
+    Форматирование:
+        result() и results() поддерживают include_zero
+        для вывода нулевых числовых значений.
     """
 
     def __init__(self, *args, labels: dict | None = None,
@@ -101,19 +111,49 @@ class Stats(dict):
         """
         self._ensure(key, set).update(values)
 
-    def bucket(self, key: str) -> dict:
-        """Возвращает dict-накопитель по ключу key.
+    @overload
+    def bucket(self, key: str) -> dict: ...
+
+    @overload
+    def bucket[T: (dict, list, set)](
+            self,
+            key: str,
+            expected: type[T],
+    ) -> T: ...
+
+    def bucket(
+            self,
+            key: str,
+            expected: type[dict] | type[list] | type[set] = dict,
+    ) -> dict | list | set:
+        """Возвращает типизированный накопитель по ключу.
 
         Вход:
-            key — имя словаря-накопителя.
+            key — имя накопителя.
+            expected — ожидаемый тип накопителя: dict, list, set.
+                       По умолчанию dict.
 
         Выход:
-            dict, созданный при первом обращении.
+            Существующий накопитель или новый пустой накопитель
+            указанного типа при отсутствии ключа.
 
-        Роль: вложенные словари (per_seller, per_receiver и т.п.);
-              если ключ занят не dict — TypeError.
+        Роль:
+            Получение накопителя для непосредственной работы
+            с его содержимым. При несовпадении типов — TypeError.
+            Для чтения без создания ключа используется get().
+
+        Примеры:
+            stats.bucket("prices")               — словарь.
+            stats.bucket("conflict_lines", list) — список.
+            stats.bucket("sellers", set)         — множество.
         """
-        return self._ensure(key, dict)
+        if expected not in (dict, list, set):
+            raise TypeError(
+                "Stats.bucket(): допустимые типы накопителей "
+                "— dict, list, set"
+            )
+
+        return self._ensure(key, expected)
 
     def drop(self, key: str) -> None:
         """Удаляет ключ (одноразовый счётчик).
@@ -125,27 +165,117 @@ class Stats(dict):
         """
         self.pop(key, None)
 
-    def result(self, key: str, label: int | tuple = 0) -> str | None:
-        """Строка «подпись: значение» или None, если значения нет.
+    def result(
+            self,
+            key: str,
+            label: int | tuple = 0,
+            *,
+            include_zero: bool = False,
+    ) -> str | None:
+        """Форматирует значение с соответствующей подписью.
 
         Вход:
             key — имя ключа.
             label — номер подписи в labels[key] или кортеж номеров
                     (подписи склеиваются через пробел); неверный
                     номер/тип → первая подпись.
+            include_zero — включать нулевые числовые значения.
 
         Выход:
-            «подпись: значение»; подписи нет — просто значение;
-            значения нет (falsy) — None.
+            Строка «подпись: значение».
+            Если подпись отсутствует — только значение.
+            Если значение отсутствует или пустое — None.
 
-        Роль: единая точка «нулевые не пишем» для блоков вывода.
+        Роль: единая точка форматирования отдельного показателя
+              статистики с управлением выводом нулевых значений.
         """
         value = self.get(key)
+
         if not value:
-            return None
+            if not (
+                include_zero
+                and type(value) in (int, float)
+                and value == 0
+            ):
+                return None
+
         text = self._pick_label(self._labels.get(key) or (), label)
         formatted = self._format_value(value)
+
         return f"{text}: {formatted}" if text else formatted
+
+    def results(
+            self,
+            *keys: str | tuple[str, int | tuple[int, ...]],
+            include_zero: bool = False,
+    ) -> list[str]:
+        """Форматирует несколько показателей статистики.
+
+        Вход:
+            keys — ключи в порядке вывода.
+                   Допускаются ключи и пары (ключ, подпись).
+                   Подпись — индекс или кортеж индексов.
+            include_zero — включать нулевые числовые значения.
+
+        Выход:
+            Список форматированных строк без None.
+            При отсутствии результатов — пустой список.
+
+        Роль: массовое получение результатов через result()
+              с сохранением порядка и индивидуального выбора
+              подписей.
+        """
+        rows = []
+
+        for item in keys:
+            match item:
+                case str():
+                    key, label = item, 0
+                case (str() as name, index):
+                    key, label = name, index
+                case _:
+                    raise TypeError(
+                        "Stats.results(): ожидался ключ "
+                        "или пара (ключ, подпись)"
+                    )
+
+            text = self.result(
+                key, label,
+                include_zero=include_zero,
+            )
+
+            if text is not None:
+                rows.append(text)
+
+        return rows
+
+    def total(self, *keys: str) -> int | float:
+        """Суммирует числовые показатели статистики.
+
+        Вход:
+            keys — ключи суммируемых показателей.
+                   Повторные вхождения учитываются повторно.
+
+        Выход:
+            Сумма числовых значений.
+            При отсутствии показателей — 0.
+
+        Роль: получение общей суммы без изменения статистики.
+              Отсутствующие ключи считаются нулевыми.
+              Значения других типов, кроме int и float,
+              пропускаются без логирования.
+        """
+        total = 0
+
+        for key in keys:
+            value = self.get(key, 0)
+
+            if type(value) not in (int, float):
+                continue
+
+            total += value
+
+        return total
 
     def _ensure(self, key: str, expected: type):
         """Возвращает значение по ключу; создаёт пустой expected при отсутствии.

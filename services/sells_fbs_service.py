@@ -27,6 +27,8 @@ from utils.text_utils import TextUtils
 from utils.file_helper import FileHelper, FilenameUtils
 from utils.parsers import DateParser, PreFinalRow
 from datetime import datetime
+from functools import partial
+from utils.log_tools.log_composer import LogComposer
 from utils.price_utils import AveragePriceResolver, PriceFiller
 from utils.sells_fbs_report_utils import (
     WBReportReader, OZONReportReader,
@@ -541,37 +543,21 @@ class PreparationService:
                     stats.inc("error")
 
         # Сводка копирования.
-        copied_total = (
-                stats["copied_wb"] + stats["copied_ozon"]
-                + stats["copied_wh"] + stats["copied_unknown"]
-                + stats["copied_garbage"] + stats["processed_returns"]
+        copied_keys = (
+            "copied_wh", "copied_wb", "copied_ozon",
+            "copied_unknown", "copied_garbage", "processed_returns",
         )
+        for title, keys in (
+            ("Скопировано всего", copied_keys),
+            ("Не скопировано", ("exists", "error")),
+        ):
+            total = stats.total(*keys)
+            logger.lines(
+                stats.results(*keys), Channel.INFO_LOG, indent=2,
+                title=f"{title}: {total}" if total else None,
+            )
         logger.lines(
-            [
-                stats.result("copied_wh"),
-                stats.result("copied_wb"),
-                stats.result("copied_ozon"),
-                stats.result("copied_unknown"),
-                stats.result("copied_garbage"),
-                stats.result("processed_returns"),
-            ],
-            Channel.INFO_LOG, indent=2,
-            title=(
-                f"Скопировано всего: {copied_total}"
-                if copied_total else None
-            ),
-        )
-        not_copied = stats["exists"] + stats["error"]
-        logger.lines(
-            [stats.result("exists"), stats.result("error")],
-            Channel.INFO_LOG, indent=2,
-            title=(
-                f"Не скопировано: {not_copied}"
-                if not_copied else None
-            ),
-        )
-        logger.lines(
-            [stats.result("sellers_wb"), stats.result("sellers_ozon")],
+            stats.results("sellers_wb", "sellers_ozon"),
             Channel.INFO_LOG, indent=2, title="Продавцы:",
         )
         # ---------- Фаза 6. Разбивка склада. ----------
@@ -672,13 +658,10 @@ class PreparationService:
                 if file_name not in totals["files"]:
                     totals["files"].append(file_name)
 
-        lines = [
-            totals.result("created"),
-            totals.result("appended"),
-            totals.result("skipped_garbage"),
-            totals.result("written_unknown"),
-            totals.result("written_returns"),
-        ]
+        lines = totals.results(
+            "created", "appended", "skipped_garbage",
+            "written_unknown", "written_returns",
+        )
         if totals["files"]:
             lines.append("Сформированы отчёты:")
             lines.extend(
@@ -1152,12 +1135,11 @@ class PreparationService:
                 "Этап: Разрешение конфликтов",
                 Channel.REPORT, Channel.INFO_LOG, separator=True,
             )
-            for conflict_line in stats.bucket("conflict_lines"):
+            for conflict_line in stats.get("conflict_lines", []):
                 logger.report(conflict_line)
             text = stats.result("conflict_count")
-            if text:
-                logger.line("\n" + text, Channel.WARNING_FILE)
-            logger.lines(
+            logger.summary(
+                f"\n{text}" if text else None,
                 [
                     f"Всего конфликтов: {conflict_count}",
                     f"Продавцов затронуто: {len(per_seller_lost)}",
@@ -1173,7 +1155,7 @@ class PreparationService:
                         if seller.name in per_seller_lost
                     ],
                 ],
-                Channel.INFO_LOG, indent=2,
+                Channel.WARNING_FILE, detail_channels=(Channel.INFO_LOG,),
                 title="\nКонфликты КИЗов между продавцами:",
             )
             stats.drop("conflict_lines")
@@ -1425,29 +1407,16 @@ class PreparationService:
             )
 
         # 5. Сводка собранных к записи КИЗов.
-        total_to_write = len(pending_sold)
+        sources = (
+            ("Из отчётов со склада", wh_result["added"]),
+            ("Из отчётов WB", wb_result["added"]),
+            ("Из отчётов Ozon", ozon_result["added"]),
+            ("Всего к записи", len(pending_sold)),
+        )
+        lines = [f"{label}: {count}" for label, count in sources if count]
+        lines.extend(stats.results("copied_garbage", "processed_returns"))
         logger.lines(
-            [
-                (
-                    f"Из отчётов со склада: {wh_result['added']}"
-                    if wh_result['added'] else None
-                ),
-                (
-                    f"Из отчётов WB: {wb_result['added']}"
-                    if wb_result['added'] else None
-                ),
-                (
-                    f"Из отчётов Ozon: {ozon_result['added']}"
-                    if ozon_result['added'] else None
-                ),
-                (
-                    f"Всего к записи: {total_to_write}"
-                    if total_to_write else None
-                ),
-                stats.result("copied_garbage"),
-                stats.result("processed_returns"),
-            ],
-            Channel.INFO_LOG, indent=2,
+            lines, Channel.INFO_LOG, indent=2,
             title="\nСобрано к записи в базу КИЗов:",
         )
 
@@ -1806,66 +1775,56 @@ class DataVerificationService:
         # ============================================================
         logger.fanout("", Channel.INFO_LOG, separator=True)
 
+        seller_order = tuple(seller.name for seller in sellers)
+        seller_groups = partial(
+            LogComposer.grouped, order=seller_order,
+            group_format=lambda name: f"Продавец {name}:",
+            skip_empty=False,
+        )
+
         missing_reports = stats.bucket("missing_reports")
         if missing_reports:
-            lines = ["Отсутствующие отчёты:"]
-            for seller in sellers:
-                if seller.name in missing_reports:
-                    lines.append(f" Продавец {seller.name}:")
-                    for platform in ("WB", "OZON", "склада"):
-                        if platform in missing_reports[seller.name]:
-                            safe_name = TextUtils.sanitize_filename(
-                                seller.name
-                            )
-                            lines.append(
-                                f" Отчёт_{platform}_{safe_name}_"
-                                f"{ctx.date_str}.xlsx"
-                            )
-            logger.lines(lines, Channel.INFO_LOG)
+            filenames = {
+                name: [
+                    f"Отчёт_{platform}_{TextUtils.sanitize_filename(name)}_"
+                    f"{ctx.date_str}.xlsx"
+                    for platform in ("WB", "OZON", "склада")
+                    if platform in missing_reports[name]
+                ]
+                for name in seller_order if name in missing_reports
+            }
+            logger.lines(
+                seller_groups(filenames, title="Отсутствующие отчёты:", item_indent=1),
+                Channel.INFO_LOG,
+            )
             logger.info("")
 
-        no_expected_matches = stats.bucket("no_expected_matches")
-        if no_expected_matches:
-            lines = [
-                "Отчёты в которых не должно было быть совпадений "
-                "из-за отсутствия КИЗов к списанию:"
-            ]
-            for seller in sellers:
-                if seller.name in no_expected_matches:
-                    lines.append(f" Продавец {seller.name}:")
-                    for report_name in no_expected_matches[seller.name]:
-                        lines.append(f"    {report_name}")
-            logger.lines(lines, Channel.INFO_LOG)
-            logger.info("")
-
-        no_matched = stats.bucket("no_matched")
-        if no_matched:
-            lines = ["Отчёты в которых не было найдено совпадений:"]
-            for seller in sellers:
-                if seller.name in no_matched:
-                    lines.append(f" Продавец {seller.name}:")
-                    for report_name in no_matched[seller.name]:
-                        lines.append(f"    {report_name}")
-            logger.lines(lines, Channel.INFO_LOG)
-            logger.info("")
+        for key, title in (
+            ("no_expected_matches", "Отчёты в которых не должно было быть "
+             "совпадений из-за отсутствия КИЗов к списанию:"),
+            ("no_matched", "Отчёты в которых не было найдено совпадений:"),
+        ):
+            reports = stats.bucket(key)
+            if reports:
+                logger.lines(seller_groups(reports, title=title), Channel.INFO_LOG)
+                logger.info("")
 
         missing_seller_files = stats.get("missing_seller_files", set())
         if missing_seller_files:
             lines = ["Продавцы без файла для проверки:"]
-            for seller in sellers:
-                if seller.name in missing_seller_files:
-                    lines.append(f" {seller.name}")
+            lines.extend(f" {name}" for name in seller_order if name in missing_seller_files)
             logger.lines(lines, Channel.INFO_LOG)
             logger.info("")
 
         unreadable_reports = stats.bucket("unreadable_reports")
         if unreadable_reports:
-            lines = ["Не прочитавшиеся отчёты:"]
-            for seller in sellers:
-                if seller.name in unreadable_reports:
-                    lines.append(f" Продавец {seller.name}:")
-                    for report_name, reason in unreadable_reports[seller.name]:
-                        lines.append(f" {report_name} ({reason})")
+            lines = seller_groups(
+                unreadable_reports, title="Не прочитавшиеся отчёты:",
+                items_format=lambda items: (
+                    f"{name} ({reason})" for name, reason in items
+                ),
+                item_indent=1,
+            )
             logger.lines(lines, Channel.INFO_LOG)
             logger.info("")
 
@@ -2183,20 +2142,17 @@ class FinalProcessingService:
                 logger.report(
                     f" Всего строк: {sheet.max_row - 1}"
                 )
-                if filter_stats['status']:
-                    logger.report("Удалено по статусу:")
-                    for status, count in sorted(
-                            filter_stats['status'].items(),
-                            key=lambda x: x[0].lower(),
-                    ):
-                        logger.report(f"\t{status}: {count}")
-                if owner_counts:
-                    logger.report("Удалено по владельцу:")
-                    for owner, count in sorted(
-                            owner_counts.items(),
-                            key=lambda x: x[0].lower(),
-                    ):
-                        logger.report(f"\t{owner}: {count}")
+                for title, counts in (
+                    ("Удалено по статусу:", filter_stats["status"]),
+                    ("Удалено по владельцу:", owner_counts),
+                ):
+                    if counts:
+                        logger.report(title)
+                        for line in LogComposer.pairs(
+                            counts, order=sorted(counts, key=str.lower),
+                            template="\t{key}: {value}",
+                        ):
+                            logger.report(line)
                 logger.report(
                     f" Сохранено: {filter_stats['total_kept']} строк"
                 )
@@ -2298,39 +2254,27 @@ class FinalProcessingService:
         # Info-сводка по обработке файлов.
         logger.lines(
             [
-                (
-                    f"Продавцов обработано: {len(sellers)}"
-                    if sellers else None
+                f"Продавцов обработано: {len(sellers)}" if sellers else None,
+                *stats.results(
+                    "files_found", "files_not_found", "files_not_opened",
+                    "files_empty", "total_rows_sum", "total_kept_sum",
+                    "sellers_without_files",
                 ),
-                stats.result("files_found"),
-                stats.result("files_not_found"),
-                stats.result("files_not_opened"),
-                stats.result("files_empty"),
-                stats.result("total_rows_sum"),
-                stats.result("total_kept_sum"),
-                stats.result("sellers_without_files"),
             ],
             Channel.INFO_LOG, indent=2,
             title="\nОбработка файлов продавцов:",
         )
 
-        text = stats.result("own_kiz_count")
-        if text:
-            logger.line("\n" + text, Channel.INFO_LOG)
-
-        text = stats.result("invalid_rows_count")
-        if text:
-            logger.line("\n" + text, Channel.WARNING_FILE)
-        text = stats.result("unknown_owner_count")
-        if text:
-            logger.line("\n" + text, Channel.WARNING_FILE)
-        text = stats.result("sale_row_errors")
-        if text:
-            logger.line("\n" + text, Channel.WARNING_FILE)
-
-        text = stats.result("sellers_without_kiz")
-        if text:
-            logger.line("\n" + text, Channel.INFO_LOG)
+        for key, channel in (
+            ("own_kiz_count", Channel.INFO_LOG),
+            ("invalid_rows_count", Channel.WARNING_FILE),
+            ("unknown_owner_count", Channel.WARNING_FILE),
+            ("sale_row_errors", Channel.WARNING_FILE),
+            ("sellers_without_kiz", Channel.INFO_LOG),
+        ):
+            text = stats.result(key)
+            if text:
+                logger.line("\n" + text, channel)
 
         # ============================================================
         # Фаза 3. Фильтрация по брендам.
@@ -2380,57 +2324,39 @@ class FinalProcessingService:
         buffer_in_files = sum(
             1 for k in kiz_to_brand_data if k in pending_keys
         )
-        logger.report(f"Из них есть в базе: {base_in_files}")
-        logger.report(f"Из них есть в буфере: {buffer_in_files}")
-        logger.report(
-            f"С пустым брендом: {removal_stats['empty_brand']}"
+        filter_summary = Stats(
+            {
+                "total": total_in_files,
+                "base": base_in_files,
+                "buffer": buffer_in_files,
+                "empty_brand": removal_stats["empty_brand"],
+                "unknown_brand": removal_stats["unknown_brand"],
+                "unique_recognized": removal_stats["unique_recognized"],
+                "saved": removal_stats["saved"],
+                "deleted": removal_stats["deleted"],
+            },
+            labels={
+                "total": ["Всего уникальных КИЗов в предитоговых файлах"],
+                "base": ["Из них есть в базе"],
+                "buffer": ["Из них есть в буфере"],
+                "empty_brand": ["С пустым брендом"],
+                "unknown_brand": ["С неизвестным брендом"],
+                "unique_recognized": ["Распознано уникальных брендов"],
+                "saved": ["сохранено", "requires_saving=True → сохранено"],
+                "deleted": ["удалено", "requires_saving=False → удалено"],
+            },
         )
-        logger.report(
-            f"С неизвестным брендом: {removal_stats['unknown_brand']}"
+        common_keys = (
+            "base", "buffer", "empty_brand", "unknown_brand", "unique_recognized",
         )
-        logger.report(
-            f"Распознано уникальных брендов: "
-            f"{removal_stats['unique_recognized']}"
-        )
-        logger.report(
-            f"requires_saving=True → сохранено: "
-            f"{removal_stats['saved']}"
-        )
-        logger.report(
-            f"requires_saving=False → удалено: "
-            f"{removal_stats['deleted']}"
-        )
+        for line in filter_summary.results(
+            *common_keys, ("saved", 1), ("deleted", 1), include_zero=True,
+        ):
+            logger.report(line)
 
-        lines = []
-        if total_in_files:
-            lines.append(
-                f"  Всего уникальных КИЗов в предитоговых файлах: "
-                f"{total_in_files}"
-            )
-        if base_in_files:
-            lines.append(f"  Из них есть в базе: {base_in_files}")
-        if buffer_in_files:
-            lines.append(f"  Из них есть в буфере: {buffer_in_files}")
-        if removal_stats['empty_brand']:
-            lines.append(
-                f"  С пустым брендом: {removal_stats['empty_brand']}"
-            )
-        if removal_stats['unknown_brand']:
-            lines.append(
-                f"  С неизвестным брендом: "
-                f"{removal_stats['unknown_brand']}"
-            )
-        if removal_stats['unique_recognized']:
-            lines.append(
-                f"  Распознано уникальных брендов: "
-                f"{removal_stats['unique_recognized']}"
-            )
-        if removal_stats['saved']:
-            lines.append(f"  сохранено: {removal_stats['saved']}")
-        if removal_stats['deleted']:
-            lines.append(f"  удалено: {removal_stats['deleted']}")
         logger.lines(
-            lines, Channel.INFO_LOG,
+            filter_summary.results("total", *common_keys, "saved", "deleted"),
+            Channel.INFO_LOG, indent=2,
             title="\nСводка по фильтрации КИЗов:",
         )
 
@@ -2477,60 +2403,36 @@ class FinalProcessingService:
                             "некорректный результат"
                         )
 
-        if stats.get("status_counts_by_seller"):
-            lines = ["Удалено по статусам (по продавцам):"]
-            for seller in sellers:
-                status_counts = stats.bucket(
-                    "status_counts_by_seller",
-                ).get(seller.name)
-                if not status_counts:
-                    continue
-                lines.append(f"  {seller.name}:")
-                for status_name in sorted(
-                        status_counts.keys(), key=lambda x: x.lower()
-                ):
-                    lines.append(
-                        f'    "{status_name}": '
-                        f"{status_counts[status_name]}"
-                    )
-            if len(lines) > 1:
-                logger.lines(
-                    lines[1:], Channel.INFO_LOG,
-                    title="\n" + lines[0],
-                )
-                for line in lines:
-                    logger.report(line)
+        def format_counts(counts, *, owners=False):
+            """Формирует строки счётчиков с отдельным выводом пустого владельца."""
+            keys = sorted(
+                (key for key in counts if not owners or key != "(пусто)"),
+                key=str.lower,
+            )
+            rows = LogComposer.pairs(
+                counts, order=keys, template='"{key}": {value}',
+            )
+            if owners and counts.get("(пусто)"):
+                rows.append(f"Без указания владельца: {counts['(пусто)']}")
+            return rows
 
-        if stats.get("owner_counts_by_seller"):
-            lines = [
-                "Удалено по владельцам (не из списка продавцов):"
-            ]
-            for seller in sellers:
-                owner_counts = stats.bucket(
-                    "owner_counts_by_seller",
-                ).get(seller.name)
-                if not owner_counts:
-                    continue
-                lines.append(f"  {seller.name}:")
-                for owner_name in sorted(
-                        (k for k in owner_counts if k != "(пусто)"),
-                        key=lambda x: x.lower(),
-                ):
-                    lines.append(
-                        f'    "{owner_name}": '
-                        f"{owner_counts[owner_name]}"
-                    )
-                empty_owner_count = owner_counts.get("(пусто)", 0)
-                if empty_owner_count:
-                    lines.append(
-                        f"    Без указания владельца: "
-                        f"{empty_owner_count}"
-                    )
+        for key, title, formatter in (
+            ("status_counts_by_seller", "Удалено по статусам (по продавцам):",
+             format_counts),
+            ("owner_counts_by_seller", "Удалено по владельцам (не из списка продавцов):",
+             partial(format_counts, owners=True)),
+        ):
+            groups = stats.get(key)
+            if not groups:
+                continue
+            lines = LogComposer.grouped(
+                groups, title=title,
+                order=(s.name for s in sellers if groups.get(s.name)),
+                group_format=lambda name: f"{name}:",
+                items_format=formatter, group_indent=2, skip_empty=False,
+            )
             if len(lines) > 1:
-                logger.lines(
-                    lines[1:], Channel.INFO_LOG,
-                    title="\n" + lines[0],
-                )
+                logger.lines(lines[1:], Channel.INFO_LOG, title="\n" + title)
                 for line in lines:
                     logger.report(line)
 
@@ -2865,15 +2767,12 @@ class FinalProcessingService:
                     pass
 
         logger.lines(
-            [
-                stats.result("sellers_processed"),
-                stats.result("sellers_skipped_ready"),
-                stats.result("sellers_skipped_no_file"),
-                stats.result("sellers_skipped_no_requester"),
-                stats.result("sellers_skipped_cancelled"),
-                stats.result("sellers_with_error"),
-                stats.result("sellers_without_files"),
-            ],
+            stats.results(
+                "sellers_processed", "sellers_skipped_ready",
+                "sellers_skipped_no_file", "sellers_skipped_no_requester",
+                "sellers_skipped_cancelled", "sellers_with_error",
+                "sellers_without_files",
+            ),
             Channel.INFO_LOG, indent=2,
             title="\nОбработка продавцов:",
         )
@@ -2924,9 +2823,10 @@ class FinalProcessingService:
                 [
                     "По продавцам:" if per_seller_lines else None,
                     *per_seller_lines,
-                    stats.result("total_gtins_in_prices"),
-                    stats.result("total_skipped_already_priced"),
-                    stats.result("total_skipped_no_gtin"),
+                    *stats.results(
+                        "total_gtins_in_prices", "total_skipped_already_priced",
+                        "total_skipped_no_gtin",
+                    ),
                     (
                         f"Пропущено (GTIN нет в ценах): "
                         f"{stats['total_skipped_not_in_prices']} строк, "
