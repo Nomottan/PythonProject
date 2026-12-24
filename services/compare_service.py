@@ -27,12 +27,15 @@ from datetime import date
 from typing import Optional
 
 from utils.context import TaskContext
-from utils.excel_helper import ExcelHelper
+from utils.excel_helper import (
+    WorkbookOpener,
+    WorkbookWriter,
+    SupplyItemsReader,
+    CandidatesReader,
+    ConsolidatedSupplyBuilder,
+)
 from utils.text_utils import TextUtils
 from utils.txt_helper import TextFileWriter
-from utils.compare_readers import (
-    SupplyItemsReader, CandidatesReader, ConsolidatedSupplyBuilder,
-)
 from models.models import SupplyItem, Candidate
 from services.compare_stages import Stage1, Stage2, Stage3
 from storage.compare_mappings_storage import CompareMappingsStorage
@@ -316,9 +319,12 @@ class CompareService:
             logger.report(f"Исходный файл: {supply_path.name}")
             logger.report(f"Копия: {copy_path.name}")
 
-        wb = ExcelHelper.open_data_file(
-            supply_path, read_only=False, data_only=True,
+        wb = WorkbookOpener.open(
+            supply_path, logger=logger, description="лист поставки",
+            read_only=False,
         )
+        if wb is None:
+            raise OSError(f"Не удалось открыть лист поставки: {supply_path.name}")
         try:
             ws = wb.active
             if (ws.max_row is not None and ws.max_row > 0
@@ -515,7 +521,7 @@ class ReportGenerator:
     Роль:
         Тонкий генератор. Сохранение структуры столбцов и порядка
         строк повторяет старый ReportGenerator.generate, но Excel
-        пишется через ExcelHelper.create_report_workbook, а txt —
+        пишется через WorkbookWriter.create, а txt —
         через CompareReportTxtWriter.
 
     Контракт:
@@ -588,13 +594,11 @@ class ReportGenerator:
                 ])
 
         report_path = output_dir / f"Отчёт_сравнения_{date_str}.xlsx"
-        wb, _ = ExcelHelper.create_report_workbook(
-            headers, rows, sheet_name="Сравнение",
-        )
-        try:
-            wb.save(report_path)
-        finally:
-            wb.close()
+        if not WorkbookWriter.create(
+                report_path, headers, rows, sheet_name="Сравнение",
+                logger=self._logger,
+        ):
+            raise OSError(f"Не удалось сохранить отчёт: {report_path.name}")
 
         if self._logger is not None:
             self._logger.report(f"Отчёт сохранён: {report_path.name}")
@@ -636,4 +640,3 @@ class ReportGenerator:
                         f"Список лишних в поставках сохранён: "
                         f"{unused_path.name}"
                     )
-

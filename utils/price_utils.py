@@ -304,7 +304,7 @@ class FillStats:
     """Статистика второго этапа заполнения цен (по GTIN из price_map).
 
     Поля:
-        total_gtins_in_prices — уникальных GTIN в price_map (для
+        gtins_in_prices — уникальных GTIN в price_map (для
                                 которых удалось извлечь из КИЗа).
         filled_rows — строк получили цену на этом этапе.
         unique_gtins_filled — уникальных GTIN, для которых этап 2
@@ -317,7 +317,7 @@ class FillStats:
         unique_gtins_not_in_prices — уникальных GTIN среди
                                      skipped_not_in_prices.
     """
-    total_gtins_in_prices: int
+    gtins_in_prices: int
     filled_rows: int
     unique_gtins_filled: int
     skipped_already_priced: int
@@ -385,9 +385,30 @@ class PriceFiller:
         return True
 
     @staticmethod
+    def gtin_templates(*, accumulated: bool = False) -> dict[str, str]:
+        """Возвращает независимые шаблоны для продавца или суммы по продавцам."""
+        unique = "уникальных GTIN в сумме по продавцам" if accumulated else "уникальных GTIN"
+        return {
+            "gtins_in_prices": (
+                "GTIN в ценах в сумме по продавцам: {gtins_in_prices}"
+                if accumulated else "GTIN в ценах: {gtins_in_prices}"
+            ),
+            "skipped_already_priced": "Пропущено (цена уже стоит): {skipped_already_priced}",
+            "skipped_no_gtin": "Пропущено (нет GTIN): {skipped_no_gtin}",
+            "skipped_not_in_prices": (
+                "Пропущено (GTIN нет в ценах): {skipped_not_in_prices} строк, "
+                "{unique_gtins_not_in_prices} " + unique
+            ),
+            "filled_rows": (
+                "Установлено цен по GTIN: {filled_rows} строк, "
+                "{unique_gtins_filled} " + unique
+            ),
+        }
+
+    @staticmethod
     def fill_by_gtin_clusters(sheet, price_map: dict,
                               rng: Optional[random.Random] = None,
-                              *, logger=None) -> FillStats:
+                              *, logger=None, stats=None) -> FillStats:
         """Этап 2: распределение цен по GTIN из price_map.
 
         Вход:
@@ -395,7 +416,8 @@ class PriceFiller:
             price_map — dict {kiz: price} из отчёта МП. Источник цен.
             rng — опциональный random.Random. None → модуль random.
             logger — LoggerV2 или None. Keyword-only. Используется
-                     для warning при пропущенных коротких КИЗах.
+                     для предупреждений и отчёта о заполнении.
+            stats — форматирует показатели без изменения накопителей.
 
         Выход:
             FillStats со статистикой этапа.
@@ -431,8 +453,8 @@ class PriceFiller:
             )
 
         # Шаг 2. Инициализация.
-        stats = FillStats(
-            total_gtins_in_prices=len(gtin_to_prices),
+        result = FillStats(
+            gtins_in_prices=len(gtin_to_prices),
             filled_rows=0,
             unique_gtins_filled=0,
             skipped_already_priced=0,
@@ -460,7 +482,7 @@ class PriceFiller:
                 row=row_idx, column=PriceFiller.PRICE_COL,
             )
             if NumberParser.is_numeric(price_cell.value):
-                stats.skipped_already_priced += 1
+                result.skipped_already_priced += 1
                 continue
 
             gtin_cell = sheet.cell(
@@ -471,31 +493,37 @@ class PriceFiller:
                 if gtin_cell.value is not None else ""
             )
             if not gtin:
-                stats.skipped_no_gtin += 1
+                result.skipped_no_gtin += 1
                 continue
 
             if gtin not in gtin_to_prices:
-                stats.skipped_not_in_prices += 1
+                result.skipped_not_in_prices += 1
                 gtins_not_in_prices.add(gtin)
                 continue
 
             price_cell.value = rng_obj.choice(gtin_to_prices[gtin])
-            stats.filled_rows += 1
+            result.filled_rows += 1
             gtins_filled.add(gtin)
 
         # Шаг 4. Финализация и возврат.
-        stats.unique_gtins_filled = len(gtins_filled)
-        stats.unique_gtins_not_in_prices = len(gtins_not_in_prices)
-        return stats
+        result.unique_gtins_filled = len(gtins_filled)
+        result.unique_gtins_not_in_prices = len(gtins_not_in_prices)
+        if logger is not None and stats is not None:
+            logger.lines(
+                stats.results(data=vars(result), templates=PriceFiller.gtin_templates()),
+                logger.channels.REPORT, indent=1,
+            )
+        return result
 
     @staticmethod
     def fill_by_average(sheet, average_price: int,
-                        rng: Optional[random.Random] = None) -> int:
+                        rng: Optional[random.Random] = None, *, logger=None) -> int:
         """Этап 3: генерация цен по средней для оставшихся нечисловых.
 
         Вход:
             sheet — открытый лист openpyxl.
             average_price — средняя цена для генерации.
+            logger — необязательный логгер для отчёта о заполнении.
             rng — опциональный random.Random для детерминированной
                   генерации. None — используется модуль random.
 
@@ -525,4 +553,6 @@ class PriceFiller:
                     average_price, rng=rng
                 )
                 count += 1
+        if logger is not None:
+            logger.report(f" Сгенерировано цен по средней: {count}")
         return count

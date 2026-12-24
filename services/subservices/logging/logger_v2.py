@@ -7,7 +7,7 @@ warning, critical, debug. Каждый метод формирует LogRecordV2
 или нет.
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from .enums import Severity, Channel
 from .record_v2 import LogRecordV2
@@ -42,6 +42,11 @@ class LoggerV2:
 
     # ---------- Публичные методы ----------
 
+    @property
+    def channels(self) -> type[Channel]:
+        """Предоставляет каналы утилитам без импорта сервисов."""
+        return Channel
+
     def status(self, msg: str) -> None:
         """Краткое статусное сообщение для UI (Channel.STATUS)."""
         self._emit(Severity.LOW, Channel.STATUS, msg)
@@ -62,26 +67,30 @@ class LoggerV2:
         """Предупреждение (Channel.WARNING_FILE)."""
         self._emit(Severity.HIGH, Channel.WARNING_FILE, msg)
 
-    def critical(self, msg: str, can_influence: bool = True) -> None:
-        """Критическое сообщение (Channel.ERROR_FILE).
+    def critical(self, msg: str, can_influence: bool = False) -> bool | None:
+        """Регистрирует ошибку и при необходимости запрашивает решение.
 
-        Вход:
-            msg — текст.
-            can_influence — может ли пользователь повлиять на ситуацию.
-                            True → MessageDialog, False → NotificationDialog.
+        Выход:
+            При can_influence=False показывает уведомление и возвращает None.
+            При True ждёт ответ. Только явное «Да» возвращает True.
         """
-        self._emit(
+        answer = self._emit(
             Severity.CRITICAL, Channel.ERROR_FILE, msg,
             can_influence=can_influence,
         )
+        return answer is True if can_influence else None
 
-    def debug(self, msg: str) -> None:
-        """Отладочное сообщение (Channel.DEBUG_FILE).
+    def debug(self, msg: str | Callable[[], str]) -> None:
+        """Отправляет техническую диагностику в DEBUG_FILE.
 
-        Роль: если debug_enabled=False — ничего не делает.
+        При выключенной отладке переданный форматировщик не вызывается.
         """
-        if self._debug_enabled:
-            self._emit(Severity.LOW, Channel.DEBUG_FILE, msg)
+        if not self._debug_enabled:
+            return
+
+        if callable(msg):
+            msg = msg()
+        self._emit(Severity.LOW, Channel.DEBUG_FILE, msg)
 
     def fanout(self, msg: str, *channels: Channel,
                separator: bool = False) -> None:
@@ -205,27 +214,28 @@ class LoggerV2:
     # ---------- Внутренние ----------
 
     def _emit(self, severity: Severity, channel: Channel,
-              message: str, can_influence: bool = None) -> None:
+              message: str, can_influence: bool = False) -> bool | None:
         """Формирует LogRecordV2 и рассылает по handlers.
 
         Вход:
             severity — важность.
             channel — канал.
             message — текст.
-            can_influence — если None, используется дефолт LogRecordV2 (True).
+            can_influence — ожидать ответ на вопрос при критической ошибке.
         Роль: единая точка рассылки. Handler'ы фильтруют сами.
         """
-        kwargs = {
-            "severity": severity,
-            "channel": channel,
-            "message": message,
-            "source": self._source,
-        }
-        if can_influence is not None:
-            kwargs["can_influence"] = can_influence
+        record = LogRecordV2(
+            severity=severity,
+            channel=channel,
+            message=message,
+            source=self._source,
+            can_influence=can_influence,
+        )
 
-        record = LogRecordV2(**kwargs)
-
+        answer = None
         for handler in self._handlers:
             if handler._should_handle(record):
-                handler.emit(record)
+                result = handler.emit(record)
+                if isinstance(result, bool):
+                    answer = result
+        return answer

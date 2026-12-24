@@ -1,7 +1,7 @@
 """
 Читатели Excel-отчётов пайплайна возвратов.
 
-Четыре класса-читателя:
+Три класса-читателя:
     ReturnsSourceReportReader — фильтрует исходный файл возвратов.
     ReturnsKizReader          — выгружает КИЗы для возврата.
     ReturnsTransferReader     — готовит строки передач между продавцами.
@@ -14,16 +14,13 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-from utils.excel_helper import ExcelHelper, WorkbookOpener
+from ..workbook_opener import WorkbookOpener
+from ..excel_worker import ExcelWorker
+from .bestmark_report import BestMarkReport
 from utils.kiz_utils import KizUtils
-from utils.parsers import ReturnsRow
+from ..excel_row import ReturnsRow
 from utils.text_utils import TextUtils
-
-if TYPE_CHECKING:
-    from services.subservices.logging import LoggerV2
-
 
 @dataclass
 class ReturnsFilterStats:
@@ -81,22 +78,11 @@ class ReturnsSourceReportReader:
         Запись нового файла и копирование исходника — за
         вызывающим сервисом.
 
-    Атрибуты класса:
-        COLUMNS_TO_KEEP — буквы исходных столбцов, которые
-                          переносятся в новый файл.
-        COL_INDICES — те же столбцы в 1-based индексах (для
-                      доступа к row по values_only=True).
-        STATUS_COL_IDX — 1-based индекс столбца статуса в исходной
-                         строке. Столбец D.
     """
-
-    COLUMNS_TO_KEEP = ('B', 'D', 'F', 'G', 'H', 'L')
-    COL_INDICES = (2, 4, 6, 7, 8, 12)
-    STATUS_COL_IDX = 4
 
     @staticmethod
     def read(source_path, allowed_companies,
-             logger: "LoggerV2") -> ReturnsSourceData:
+             logger) -> ReturnsSourceData:
         """Читает исходный файл возвратов.
 
         Вход:
@@ -110,10 +96,8 @@ class ReturnsSourceReportReader:
             headers, rows и stats с нулями.
 
         Роль:
-            Один файл — один вызов. Заголовки читаются через
-            sheet[f"{letter}1"].value (может не сработать на
-            некоторых файлах — тогда пустой список). Строки —
-            через iter_rows(values_only=True).
+            Схема BestMark определяется по первой строке. Порядок шести
+            полей в файле возвратов фиксирован независимо от исходного листа.
         """
         wb = WorkbookOpener.open(
             source_path, logger=logger,
@@ -131,18 +115,19 @@ class ReturnsSourceReportReader:
             )
 
         try:
-            sheet = wb.active
-
-            # Заголовки шести столбцов — как в старом коде, через
-            # букву столбца. В редких случаях может упасть —
-            # тогда работаем с пустым списком.
-            headers: list = []
+            report = BestMarkReport(wb.active)
+            fields = ("kiz", "status", "product_name", "brand", "gtin", "owner_company")
             try:
-                for col_letter in ReturnsSourceReportReader.COLUMNS_TO_KEEP:
-                    headers.append(sheet[f"{col_letter}1"].value)
-            except Exception as e:
-                logger.warning(f"Ошибка при чтении заголовков: {e}")
-                headers = []
+                headers = list(report.read_headers(fields))
+            except KeyError as error:
+                logger.warning(f"Ошибка при чтении заголовков: {error}")
+                return ReturnsSourceData(
+                    headers=[], rows=[],
+                    stats=ReturnsFilterStats(
+                        copied=0, skipped=0, unknown_companies={},
+                        status_counts={}, passed_companies=set(),
+                    ),
+                )
 
             rows: list = []
             unknown_companies: dict = {}
@@ -151,48 +136,31 @@ class ReturnsSourceReportReader:
             copied = 0
             skipped = 0
 
-            for row in sheet.iter_rows(min_row=2, values_only=True):
-                cell_L_val = row[11] if len(row) > 11 else None
-                cell_L_str = (
-                    str(cell_L_val).strip()
-                    if cell_L_val is not None else ""
-                )
+            for row in report.iter_values(fields):
+                _, status, _, _, _, owner = row
+                owner_name = ExcelWorker.to_str(owner)
 
                 # Фильтр по компании.
                 if allowed_companies:
-                    check_val = TextUtils.normalize(cell_L_str)
+                    check_val = TextUtils.normalize(owner_name)
                     if check_val not in allowed_companies:
-                        if cell_L_str:
-                            unknown_companies[cell_L_str] = (
-                                unknown_companies.get(cell_L_str, 0) + 1
+                        if owner_name:
+                            unknown_companies[owner_name] = (
+                                unknown_companies.get(owner_name, 0) + 1
                             )
                         skipped += 1
                         continue
 
-                if cell_L_str:
-                    passed_companies.add(cell_L_str)
+                if owner_name:
+                    passed_companies.add(owner_name)
 
-                # Статус — из исходного столбца D.
-                status_val = (
-                    row[ReturnsSourceReportReader.STATUS_COL_IDX - 1]
-                    if len(row) >= ReturnsSourceReportReader.STATUS_COL_IDX
-                    else None
-                )
-                status_str = (
-                    str(status_val).strip()
-                    if status_val is not None else ""
-                )
+                status_str = ExcelWorker.to_str(status)
                 status_key = status_str or "(пусто)"
                 status_counts[status_key] = (
                     status_counts.get(status_key, 0) + 1
                 )
 
-                # Собираем строку для нового файла.
-                new_row = []
-                for col_idx in ReturnsSourceReportReader.COL_INDICES:
-                    value = row[col_idx - 1] if len(row) >= col_idx else None
-                    new_row.append(value)
-                rows.append(tuple(new_row))
+                rows.append(row)
                 copied += 1
 
             return ReturnsSourceData(
@@ -253,7 +221,7 @@ class ReturnsKizReader:
 
     @staticmethod
     def read(file_path, kiz_validator,
-             logger: "LoggerV2") -> ReturnsKizData:
+             logger) -> ReturnsKizData:
         """Читает рабочий файл возвратов.
 
         Вход:
@@ -450,7 +418,7 @@ class ReturnsTransferReader:
 
     @staticmethod
     def read(file_path, sellers,
-             logger: "LoggerV2") -> ReturnsTransferData:
+             logger) -> ReturnsTransferData:
         """Читает файл возвратов и собирает строки передач.
 
         Вход:

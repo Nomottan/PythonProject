@@ -62,7 +62,7 @@ class HandlerV2(ABC):
     # ---------- Публичный API ----------
 
     @abstractmethod
-    def emit(self, record: LogRecordV2) -> None:
+    def emit(self, record: LogRecordV2) -> bool | None:
         """Доставляет запись по каналу handler'а.
 
         Вход: record — LogRecordV2.
@@ -426,72 +426,27 @@ class WarningFileHandler(HandlerV2):
 
 
 class CriticalHandler(HandlerV2):
-    """Handler критических событий (Severity.CRITICAL).
+    """Записывает критические ошибки и передаёт их обработчику интерфейса."""
 
-    Роль: пишет в errors.txt в корне приложения и показывает диалог.
-          Если record.can_influence — MessageDialog (пользователь
-          может повлиять), иначе — NotificationDialog.
-    """
+    def __init__(self, source, work_folder=None, paths=None, *, critical_dialog=None):
+        """Получает функцию интерфейса от менеджера логирования."""
+        super().__init__(source, work_folder, paths)
+        self._critical_dialog = critical_dialog
 
     def _should_handle(self, record: LogRecordV2) -> bool:
-        """Обрабатывает только записи с severity CRITICAL."""
+        """Принимает только критические сообщения."""
         return record.severity == Severity.CRITICAL
 
-    def emit(self, record: LogRecordV2) -> None:
-        """Пишет в errors.txt и показывает диалог.
-
-        Вход: record — запись.
-        Роль:
-            Файл пишется сразу. Диалог:
-                - если у active_child есть _ui_critical_signal —
-                  эмитим (msg, can_influence). Сигнал доставит
-                  в UI-поток и вызовет окно-получателя.
-                - иначе — старая логика через _run_in_ui_thread
-                  и show_dialog с parent = active_child.
-        """
-        # 1. Запись в errors.txt — без изменений.
-        self._append_to_file(
-            self._errors_file_path(), self._format_line(record)
-        )
-
-        # 2. Диалог.
-        msg = record.message
-        can_influence = record.can_influence
-        active_child = self._get_active_child()
-
-        if (active_child is not None
-                and hasattr(active_child, "_ui_critical_signal")):
-            active_child._ui_critical_signal.emit(msg, can_influence)
-            return
-
-        # Fallback: старая логика через _run_in_ui_thread.
-        # Если active_child нет (например, окно упало при инициализации),
-        # берем текущее активное окно приложения, чтобы диалог
-        # отцентрировался относительно него, а не экрана.
-        parent = active_child
-        if parent is None:
-            app = QApplication.instance()
-            if app is not None:
-                parent = app.activeWindow()
-
-        bg_color = getattr(parent, "bg_color", None) if parent else None
-
-        def show_dialog():
-            from ui.windows.message_dialog import (
-                MessageDialog, NotificationDialog,
-            )
-            if can_influence:
-                MessageDialog.question(
-                    parent=parent, text=msg,
-                    bg_color=bg_color, title_text="Критическая ошибка",
-                )
-            else:
-                NotificationDialog.notify(
-                    parent=parent, text=msg,
-                    bg_color=bg_color, title_text="Критическая ошибка",
-                )
-
-        self._run_in_ui_thread(show_dialog)
+    def emit(self, record: LogRecordV2) -> bool | None:
+        """Пишет в errors.txt до показа диалога. Без UI согласия нет."""
+        self._append_to_file(self._errors_file_path(), self._format_line(record))
+        if self._critical_dialog is None:
+            return False if record.can_influence else None
+        try:
+            return self._critical_dialog(record.message, record.can_influence)
+        except Exception as error:
+            self._append_to_file(self._errors_file_path(), f"Ошибка диалога: {error}")
+            return False if record.can_influence else None
 
 
 class DebugFileHandler(HandlerV2):

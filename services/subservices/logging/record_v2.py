@@ -23,7 +23,7 @@ class LogRecordV2:
         timestamp — момент создания. Если не передан — текущее время.
         can_influence — может ли пользователь повлиять на ситуацию
                         (для CriticalHandler: показывать MessageDialog
-                        или NotificationDialog). По умолчанию True.
+                        или NotificationDialog). По умолчанию False.
 
     Роль: единица передачи между LoggerV2 и HandlerV2. Иммутабельность
           гарантирует, что handler не сможет случайно изменить запись.
@@ -33,4 +33,4 @@ class LogRecordV2:
     message: str
     source: str
     timestamp: datetime = field(default_factory=datetime.now)
-    can_influence: bool = True
+    can_influence: bool = False

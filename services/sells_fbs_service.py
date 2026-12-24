@@ -19,29 +19,36 @@
 from pathlib import Path
 from utils.context import TaskContext
 from utils.excel_helper import (
-    ExcelHelper, WorkbookOpener, WorkbookWriter,
+    WorkbookOpener,
+    WorkbookWriter,
+    BaseMpReportReader,
+    WBReportReader,
+    OZONReportReader,
+    WarehouseReportReader,
+    WarehouseReportWriter,
+    FileTypeDetector,
+    ReturnsTxtWriter,
+    SalesFileGenerator,
+    SalesDuplicatesResolver,
+    PreFinalRow,
+    BestMarkReport,
+    BestMarkSalesReader,
+    FbsFinalWriter,
 )
 from utils.matchers import Matcher
 from utils.txt_helper import TextFileWriter
 from utils.text_utils import TextUtils
 from utils.file_helper import FileHelper, FilenameUtils
-from utils.parsers import DateParser, PreFinalRow
 from datetime import datetime
 from functools import partial
 from utils.log_tools.log_composer import LogComposer
 from utils.price_utils import AveragePriceResolver, PriceFiller
-from utils.sells_fbs_report_utils import (
-    WBReportReader, OZONReportReader,
-    WarehouseReportReader, WarehouseReportWriter,
-    FileTypeDetector, ReturnsTxtWriter,
-)
 from utils.path_manager import PathManager
-from utils.sales_file_generator import (
-    SalesFileGenerator, SalesDuplicatesResolver,
-)
 from utils.documents.sales_xml_regenerator import SalesXmlGenerator
 from utils.fbs_buferprices import FbsBufferPrices
 from utils.fbs_bufferkiz import FbsBufferKiz
+from models.services_workspace import FbsWorkspaceState
+from models.kiz_models import KizProcessingData
 from utils.kiz_utils import KizUtils
 from services.kiz_validator import KizValidator
 from services.subservices.logging import Channel, Stats
@@ -53,15 +60,15 @@ class PreparationService:
     Роль:
         Фазы:
             TaskContext и логгер,
+            очистка устаревших записей,
             опознание входных файлов,
             копирование склада,
             сбор неизвестных имён,
             копирование отчётов МП,
             разбивка склада,
-            чтение отчётов в одном batch-контексте KizStorage,
+            накопление данных склада, WB и Ozon в общем результате,
             разрешение конфликтов КИЗов,
-            финализация (цены, .txt, сводки),
-            очистка устаревших записей.
+            финализация (цены, очередь КИЗов, .txt, сводки).
 
     Публичный API:
         prepare(target_dir, files=None, sellers=None).
@@ -73,6 +80,15 @@ class PreparationService:
 
     # Подписи для Stats.result(): {ключ: [подпись, ...]}.
     _STAT_LABELS = {
+        "added_wh": ["Из отчётов со склада"],
+        "added_wb": ["Из отчётов WB"],
+        "added_ozon": ["Из отчётов Ozon"],
+        "pending_total": ["Всего к записи"],
+        "kiz_processed": ["Очищено вхождений КИЗов"],
+        "workspace_finals": ["Итоговых файлов"],
+        "workspace_prepared": ["Подготовлено TXT"],
+        "workspace_processed": ["Обнаружено файлов BestMark"],
+        "workspace_pending": ["КИЗов в очереди на запись"],
         "copied_wb": ["WB"],
         "copied_ozon": ["Ozon"],
         "copied_wh": ["Склад (ЧЗ МП)"],
@@ -324,20 +340,117 @@ class PreparationService:
     # Приватные методы: копирование
     # ============================================================
 
-    def prepare(self, target_dir, files=None, sellers=None):
+    @staticmethod
+    def inspect_workspace(target_dir, sellers) -> FbsWorkspaceState:
+        """Определяет состояние рабочей директории без её изменения."""
+        root, stamp = TaskContext.resolve_work_folder(target_dir, "ЧЗ_МП_{date}")
+        finals = tuple(sorted(
+            path for path in root.glob(f"ИТОГ * {stamp}.xlsx") if path.is_file()
+        ))
+        processing = root / "Обработка"
+        pending = FbsBufferKiz(processing).load()
+        prepared, processed = set(), set()
+        for seller in sellers:
+            if (processing / f"{seller.name}.txt").is_file():
+                prepared.add(seller.name)
+            if (processing / f"{seller.name}.xlsx").is_file():
+                processed.add(seller.name)
+
+        return FbsWorkspaceState(
+            root=root, finals=finals, pending=len(pending),
+            prepared=frozenset(prepared), processed=frozenset(processed),
+        )
+
+    @staticmethod
+    def _archive_workspace(workspace, action, files, logger):
+        """Архивирует выбранные группы и возвращает актуальные пути входных файлов."""
+        root = workspace.root
+        archive = FilenameUtils.next_numbered_dir(root, "Сессия-")
+        processing = root / "Обработка"
+        copy, move = [], []
+        reports = root / "Отчёты"
+        if reports.is_dir():
+            move.append(reports)
+        if processing.is_dir():
+            for path in processing.iterdir():
+                if not path.is_file():
+                    continue
+                if path.name == FbsBufferPrices.FILENAME:
+                    copy.append(path)
+                elif (path.name == FbsBufferKiz.FILENAME
+                      or path.suffix.lower() in {".txt", ".xlsx", ".xls", ".xlsm"}):
+                    move.append(path)
+
+        results = copy if action == "append" else move
+        results.extend(workspace.finals)
+        sales = root / "Продажи"
+        if sales.is_dir():
+            results.append(sales)
+
+        inputs = []
+        for original in files:
+            path = Path(original).absolute()
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            if any(path.is_relative_to(item.absolute()) for item in move):
+                path = archive / path.relative_to(root.absolute())
+            inputs.append(str(path))
+
+        counts = FileHelper.archive(root, archive, copy=copy, move=move, logger=logger)
+        groups = []
+        for title, paths in (("Перенесено", move), ("Скопировано", copy)):
+            totals = {}
+            for path in paths:
+                if path in workspace.finals:
+                    group = "ИТОГи"
+                elif path.name == FbsBufferPrices.FILENAME:
+                    group = "Буфер цен"
+                else:
+                    group = path.relative_to(root).parts[0]
+                totals[group] = totals.get(group, 0) + counts[path]
+            rows = LogComposer.pairs(totals, template="    {key}: {value}", skip_empty=True)
+            if rows:
+                groups.append([title + ":"] + rows)
+
+        logger.lines(
+            LogComposer.blocks(
+                f"Предыдущий проход сохранён в {archive.name}.",
+                *groups,
+                [
+                    f"Всего заархивировано: {sum(counts.values())} файлов.",
+                    f"Очередь предыдущего прохода перенесена в архив. КИЗов: {workspace.pending}"
+                    if workspace.pending else None,
+                ],
+            ),
+            Channel.INFO_LOG,
+        )
+        return inputs
+
+    def prepare(self, target_dir, files=None, sellers=None, *, action="new", workspace=None):
         """Запускает подготовку.
 
         Вход:
             target_dir — корневая папка задачи.
             files — список входных файлов (склад / WB / Ozon).
+            action — new, append или replace только для подготовки.
+            workspace — состояние каталога при выборе действия в окне.
             sellers — список Seller. None → [].
 
-        Выход: нет.
+        Выход: сведения о созданных TXT и количестве цен для окна.
         """
         if sellers is None:
             sellers = []
         if files is None:
             files = []
+
+        current = self.inspect_workspace(target_dir, sellers)
+        if workspace is not None and current != workspace:
+            raise RuntimeError("Состояние рабочей папки изменилось. Повторите подготовку.")
+        if action not in ("new", "append", "replace"):
+            raise ValueError(f"Неизвестный режим подготовки: {action}")
+        if action == "new" and (current.finals or current.pending or current.prepared):
+            raise RuntimeError("Обнаружены результаты предыдущего прохода. "
+                               "Необходимо выбрать способ обработки.")
 
         # ---------- Фаза 1. TaskContext + логгер. ----------
         ctx = TaskContext(
@@ -352,14 +465,48 @@ class PreparationService:
             work_folder=ctx.logs_dir,
             log_filename="log_подготовка.txt",
         )
+        stats = Stats({
+            "copied_wb": 0, "copied_ozon": 0, "copied_wh": 0,
+            "copied_unknown": 0, "copied_garbage": 0,
+            "processed_returns": 0, "exists": 0, "error": 0,
+            "added_wh": 0, "added_wb": 0, "added_ozon": 0,
+            "sellers_wb": set(), "sellers_ozon": set(),
+        }, labels=self._STAT_LABELS)
+
+        if ctx.work_folder != current.root:
+            raise RuntimeError("Состояние рабочей папки изменилось. Повторите подготовку.")
+        logger.debug(
+            f"inspect_workspace: root={current.root}, finals={len(current.finals)}, "
+            f"pending={current.pending}, txt={len(current.prepared)}, xlsx={len(current.processed)}"
+        )
+        if action != "new":
+            operation = "Дополнение" if action == "append" else "Замена"
+            logger.fanout(f"Новая сессия — {operation}", Channel.REPORT,
+                          Channel.INFO_LOG, separator=True)
+            stats.update({
+                "workspace_finals": len(current.finals),
+                "workspace_prepared": len(current.prepared),
+                "workspace_processed": len(current.processed),
+                "workspace_pending": current.pending,
+            })
+            logger.lines(
+                stats.results(
+                    "workspace_finals", "workspace_prepared",
+                    "workspace_processed", "workspace_pending",
+                ),
+                Channel.INFO_LOG, indent=4,
+                title="Обнаружены признаки предыдущего прохода.",
+            )
+            logger.status("Подготовка архива предыдущего прохода...")
+            files = self._archive_workspace(current, action, files, logger)
+
         logger.fanout(
             f"Подготовка от {ctx.today.strftime('%d.%m.%Y %H:%M')}",
             Channel.REPORT, separator=True,
         )
         logger.report(f"Рабочая папка: {ctx.work_folder}")
 
-        # ---------- Фаза 1.1. Очистка буфера и старых записей. ----------
-        FbsBufferKiz(ctx.processing_dir).clear()
+        # ---------- Фаза 1.1. Очистка старых записей. ----------
         self.kiz_validator.load()
         deleted = self.kiz_validator.clean_old_entries(months=2)
         if deleted:
@@ -384,18 +531,10 @@ class PreparationService:
             logger.warning("\nНет входных файлов для копирования")
 
         # ---------- Фаза 3. Копирование WH-файлов. ----------
-        stats = Stats({
-            "copied_wb": 0, "copied_ozon": 0, "copied_wh": 0,
-            "copied_unknown": 0, "copied_garbage": 0,
-            "processed_returns": 0, "exists": 0, "error": 0,
-            "sellers_wb": set(), "sellers_ozon": set(),
-        }, labels=self._STAT_LABELS)
-
         for src, file_type in detected.items():
             if file_type != "wh":
                 continue
-            logger.status(f"Обрабатывается: {Path(src).name}")
-            logger.report(f"\nОбработка файла: {Path(src).name}")
+            logger.fanout(f"Обработка файла: {Path(src).name}", Channel.STATUS, Channel.REPORT)
             r = self._copy_wh_file(
                 Path(src), ctx, logger, stats,
             )
@@ -500,8 +639,7 @@ class PreparationService:
             norm_stem = TextUtils.normalize(src_path.stem)
             decision = decisions.get(norm_stem)
 
-            logger.status(f"Обрабатывается: {src_path.name}")
-            logger.report(f"\nОбработка файла: {src_path.name}")
+            logger.fanout(f"Обработка файла: {src_path.name}", Channel.STATUS, Channel.REPORT)
 
             if file_type == "wb":
                 r = self._copy_wb_file(
@@ -564,44 +702,24 @@ class PreparationService:
 
 
         logger.fanout(
-            "Этап: Разбивка склада",
-            Channel.REPORT, Channel.INFO_LOG, separator=True,
+            "Разбивка складских отчётов по продавцам",
+            Channel.STATUS, Channel.REPORT, Channel.INFO_LOG, separator=True,
         )
-        logger.status("Разбивка складских отчётов по продавцам")
         self._write_wh_reports(
             ctx, logger, sellers, decisions, returns_txt_path,
         )
 
-        # ---------- Фаза 7. Чтение отчётов (единый batch). ----------
+        # ---------- Фаза 7. Чтение отчётов. ----------
         logger.fanout(
             "Этап: Чтение отчётов",
             Channel.REPORT, Channel.INFO_LOG, separator=True,
         )
 
-        for seller in sellers:
-            stats.bucket("kiz_by_seller").setdefault(
-                seller.name, set(),
-            )
-            stats.bucket("prices_by_seller").setdefault(
-                seller.name, {},
-            )
-
-        with self.kiz_validator.batch():
-            wh_result = self._read_wh_reports(ctx, sellers, logger)
-            wb_result = self._read_wb_reports(ctx, sellers, logger)
-            ozon_result = self._read_ozon_reports(ctx, sellers, logger)
-
-            self._merge_read_result(wh_result, stats)
-            self._merge_read_result(wb_result, stats)
-            self._merge_read_result(ozon_result, stats)
-
-            stats.update_set(
-                "wb_sellers_with_kiz",
-                wb_result.get("sellers_with_kiz", set()),
-            )
-            stats.extend("missed_files", wh_result["missed"])
-            stats.extend("missed_files", wb_result["missed"])
-            stats.extend("missed_files", ozon_result["missed"])
+        reports = BaseMpReportReader.create_result(seller.name for seller in sellers)
+        self._read_wh_reports(ctx, sellers, logger, stats, reports)
+        self._read_wb_reports(ctx, sellers, logger, stats, reports)
+        self._read_ozon_reports(ctx, sellers, logger, stats, reports)
+        stats.update(reports)
 
         self._log_skipped_details(stats, sellers, logger)
 
@@ -614,18 +732,17 @@ class PreparationService:
             Channel.REPORT, Channel.INFO_LOG, separator=True,
         )
         pending_sold = self._build_pending_sold(stats, logger)
-        self._finalize_reports(
+        result = self._finalize_reports(
             ctx, logger, sellers,
-            wh_result, wb_result, ozon_result,
             pending_sold, detected, stats,
         )
 
         # ---------- Финал. ----------
         logger.fanout(
             "Подготовка завершена",
-            Channel.STATUS, Channel.REPORT, Channel.INFO_LOG,
-            separator=True,
+            Channel.REPORT, Channel.INFO_LOG, separator=True,
         )
+        return result
 
 
 
@@ -676,27 +793,12 @@ class PreparationService:
     # Приватные методы: чтение отчётов
     # ============================================================
 
-    def _read_wh_reports(self, ctx, sellers, logger) -> dict:
-        """Читает все «Отчёт_склада_*.xlsx».
-
-        Выход:
-            dict со стандартными ключами (см. _read_wb_reports).
-            Источник 0 в kiz_owners.
-        """
+    def _read_wh_reports(self, ctx, sellers, logger, stats, result) -> None:
+        """Пополняет общий результат отчётами склада и выводит сводку этого источника."""
         files = FileHelper.find_files_by_pattern(
             ctx.reports_dir, "Отчёт_склада_*.xlsx",
         )
-        result = {
-            "added": 0,
-            "blocks": [],
-            "missed": [],
-            "sellers_with_kiz": set(),
-            "kiz_by_seller": {},
-            "prices_by_seller": {},
-            "kiz_owners": {},
-            "sold_records": {},
-            "skipped_details": {},
-        }
+        blocks = []
         today_str = ctx.today.strftime("%d.%m.%Y")
 
         total_files = len(files)
@@ -710,10 +812,11 @@ class PreparationService:
                     report_path=file_path,
                     sellers=sellers,
                     kiz_validator=self.kiz_validator,
-                    logger=logger,
+                    logger=logger, stats=stats,
+                    counters={"processed": "kiz_processed"},
                 )
                 if read_result.reason is not None:
-                    result["missed"].append(
+                    result["missed_files"].append(
                         (file_path.name, read_result.reason)
                     )
                     continue
@@ -721,91 +824,27 @@ class PreparationService:
                 if data is None:
                     continue
 
-                result["added"] += data.added
-                seller_name = data.seller.name
-                result["kiz_by_seller"].setdefault(seller_name, set())
-                result["kiz_by_seller"][seller_name].update(data.full_kizs)
-
-                sold_bucket = result["sold_records"].setdefault(
-                    seller_name, {},
-                )
-                for full_kiz, sold_date in data.sold_records.items():
-                    sold_bucket.setdefault(full_kiz, sold_date)
-
-                for full_kiz in data.full_kizs:
-                    result["kiz_owners"].setdefault(full_kiz, []).append(
-                        (seller_name, today_str, 0)
-                    )
-
-                block = [
-                    f"Файл: {file_path.name}",
-                    f"  Продавец: {seller_name}",
-                    f"  Всего уникальных: {data.total_unique}",
-                    f"  Добавлено: {data.added}",
-                ]
-                if data.skipped_no_return:
-                    block.append(
-                        f"  Уже проданы без возврата: "
-                        f"{data.skipped_no_return}"
-                    )
-                if data.skipped_date_before_return:
-                    block.append(
-                        f"  Дата продажи раньше даты возврата: "
-                        f"{data.skipped_date_before_return}"
-                    )
-                if data.skipped_dup:
-                    block.append(
-                        f"  Дубликаты в отчёте: {data.skipped_dup}"
-                    )
-                result["blocks"].append("\n".join(block))
-                result["skipped_details"].setdefault(
-                    seller_name, [],
-                ).extend(data.skipped_details)
+                WarehouseReportReader.collect(result, data, 0, warehouse_day=today_str)
+                stats.inc("added_wh", data.added)
+                blocks.append(WarehouseReportReader.summary(file_path.name, data, stats))
             except Exception as e:
                 logger.critical(
                     f"Ошибка обработки файла {file_path.name}: {e}",
                     can_influence=False,
                 )
-                result["missed"].append(
+                result["missed_files"].append(
                     (file_path.name, "ошибка чтения")
                 )
                 continue
 
-        if result["blocks"]:
-            logger.info("\n" + "\n\n".join(result["blocks"]))
-        return result
+        logger.lines(LogComposer.blocks(*blocks), Channel.INFO_LOG)
 
-    def _read_wb_reports(self, ctx, sellers, logger) -> dict:
-        """Читает все «Отчёт_WB_*.xlsx».
-
-        Выход:
-            dict {
-                added: int,
-                blocks: list[str],
-                missed: list[(file_name, reason)],
-                sellers_with_kiz: set,
-                kiz_by_seller: {seller_name: set(full_kiz)},
-                prices_by_seller: {seller_name: {storage_kiz: price}},
-                kiz_owners: {full_kiz: [(seller, date, src)]},
-                sold_records: {full_kiz: "DD-MM-YYYY"},
-                skipped_details: {seller_name: [detail, ...]},
-            }
-            Источник 1 в kiz_owners.
-        """
+    def _read_wb_reports(self, ctx, sellers, logger, stats, result) -> None:
+        """Пополняет общий результат отчётами WB и выводит сводку этого источника."""
         files = FileHelper.find_files_by_pattern(
             ctx.reports_dir, "Отчёт_WB_*.xlsx",
         )
-        result = {
-            "added": 0,
-            "blocks": [],
-            "missed": [],
-            "sellers_with_kiz": set(),
-            "kiz_by_seller": {},
-            "prices_by_seller": {},
-            "kiz_owners": {},
-            "sold_records": {},
-            "skipped_details": {},
-        }
+        blocks = []
 
         for file_path in files:
             try:
@@ -814,10 +853,11 @@ class PreparationService:
                     report_path=file_path,
                     sellers=sellers,
                     kiz_validator=self.kiz_validator,
-                    logger=logger,
+                    logger=logger, stats=stats,
+                    counters={"processed": "kiz_processed"},
                 )
                 if read_result.reason is not None:
-                    result["missed"].append(
+                    result["missed_files"].append(
                         (file_path.name, read_result.reason)
                     )
                     continue
@@ -825,86 +865,28 @@ class PreparationService:
                 if data is None:
                     continue
 
-                result["added"] += data.added
-                seller_name = data.seller.name
-                result["kiz_by_seller"].setdefault(seller_name, set())
-                result["kiz_by_seller"][seller_name].update(data.full_kizs)
-                result["prices_by_seller"].setdefault(seller_name, {})
-                result["prices_by_seller"][seller_name].update(data.prices)
-                result["sellers_with_kiz"].add(seller_name)
-
-                sold_bucket = result["sold_records"].setdefault(
-                    seller_name, {},
-                )
-                for full_kiz, sold_date in data.sold_records.items():
-                    sold_bucket.setdefault(full_kiz, sold_date)
-
-                for full_kiz in data.full_kizs:
-                    result["kiz_owners"].setdefault(full_kiz, []).append(
-                        (seller_name, data.kiz_dates.get(full_kiz), 1)
-                    )
-
-                block = [
-                    f"Файл: {file_path.name}",
-                    f"  Продавец: {seller_name}",
-                    f"  Всего уникальных: {data.total_unique}",
-                    f"  Добавлено: {data.added}",
-                ]
-                if data.skipped_no_return:
-                    block.append(
-                        f"  Уже проданы без возврата: "
-                        f"{data.skipped_no_return}"
-                    )
-                if data.skipped_date_before_return:
-                    block.append(
-                        f"  Дата продажи раньше даты возврата: "
-                        f"{data.skipped_date_before_return}"
-                    )
-                if data.skipped_dup:
-                    block.append(
-                        f"  Дубликаты в отчёте: {data.skipped_dup}"
-                    )
-                if data.prices:
-                    block.append(f"  Цен собрано: {len(data.prices)}")
-                result["blocks"].append("\n".join(block))
-                result["skipped_details"].setdefault(
-                    seller_name, [],
-                ).extend(data.skipped_details)
+                WBReportReader.collect(result, data, 1)
+                stats.inc("added_wb", data.added)
+                stats.bucket("wb_sellers_with_kiz", set).add(data.seller.name)
+                blocks.append(WBReportReader.summary(file_path.name, data, stats))
             except Exception as e:
                 logger.critical(
                     f"Ошибка обработки файла {file_path.name}: {e}",
                     can_influence=False,
                 )
-                result["missed"].append(
+                result["missed_files"].append(
                     (file_path.name, "ошибка чтения")
                 )
                 continue
 
-        if result["blocks"]:
-            logger.info("\n" + "\n\n".join(result["blocks"]))
-        return result
+        logger.lines(LogComposer.blocks(*blocks), Channel.INFO_LOG)
 
-    def _read_ozon_reports(self, ctx, sellers, logger) -> dict:
-        """Читает все «Отчёт_OZON_*.xlsx».
-
-        Выход:
-            Тот же формат, что _read_wb_reports, но prices_by_seller
-            пуст — Ozon цены не собирает. Источник 2 в kiz_owners.
-        """
+    def _read_ozon_reports(self, ctx, sellers, logger, stats, result) -> None:
+        """Пополняет общий результат отчётами Ozon и выводит сводку этого источника."""
         files = FileHelper.find_files_by_pattern(
             ctx.reports_dir, "Отчёт_OZON_*.xlsx",
         )
-        result = {
-            "added": 0,
-            "blocks": [],
-            "missed": [],
-            "sellers_with_kiz": set(),
-            "kiz_by_seller": {},
-            "prices_by_seller": {},
-            "kiz_owners": {},
-            "sold_records": {},
-            "skipped_details": {},
-        }
+        blocks = []
 
         for file_path in files:
             try:
@@ -913,10 +895,11 @@ class PreparationService:
                     report_path=file_path,
                     sellers=sellers,
                     kiz_validator=self.kiz_validator,
-                    logger=logger,
+                    logger=logger, stats=stats,
+                    counters={"processed": "kiz_processed"},
                 )
                 if read_result.reason is not None:
-                    result["missed"].append(
+                    result["missed_files"].append(
                         (file_path.name, read_result.reason)
                     )
                     continue
@@ -924,98 +907,20 @@ class PreparationService:
                 if data is None:
                     continue
 
-                result["added"] += data.added
-                seller_name = data.seller.name
-                result["kiz_by_seller"].setdefault(seller_name, set())
-                result["kiz_by_seller"][seller_name].update(data.full_kizs)
-
-                sold_bucket = result["sold_records"].setdefault(
-                    seller_name, {},
-                )
-                for full_kiz, sold_date in data.sold_records.items():
-                    sold_bucket.setdefault(full_kiz, sold_date)
-
-                for full_kiz in data.full_kizs:
-                    result["kiz_owners"].setdefault(full_kiz, []).append(
-                        (seller_name, data.kiz_dates.get(full_kiz), 2)
-                    )
-
-                block = [
-                    f"Файл: {file_path.name}",
-                    f"  Продавец: {seller_name}",
-                    f"  Всего уникальных: {data.total_unique}",
-                    f"  Добавлено: {data.added}",
-                ]
-                if data.skipped_no_return:
-                    block.append(
-                        f"  Уже проданы без возврата: "
-                        f"{data.skipped_no_return}"
-                    )
-                if data.skipped_date_before_return:
-                    block.append(
-                        f"  Дата продажи раньше даты возврата: "
-                        f"{data.skipped_date_before_return}"
-                    )
-                if data.skipped_dup:
-                    block.append(
-                        f"  Дубликаты в отчёте: {data.skipped_dup}"
-                    )
-                result["blocks"].append("\n".join(block))
-                result["skipped_details"].setdefault(
-                    seller_name, [],
-                ).extend(data.skipped_details)
+                OZONReportReader.collect(result, data, 2)
+                stats.inc("added_ozon", data.added)
+                blocks.append(OZONReportReader.summary(file_path.name, data, stats))
             except Exception as e:
                 logger.critical(
                     f"Ошибка обработки файла {file_path.name}: {e}",
                     can_influence=False,
                 )
-                result["missed"].append(
+                result["missed_files"].append(
                     (file_path.name, "ошибка чтения")
                 )
                 continue
 
-        if result["blocks"]:
-            logger.info("\n" + "\n\n".join(result["blocks"]))
-        return result
-
-    @staticmethod
-    def _merge_read_result(result, stats) -> None:
-        """Мержит результат _read_*_reports в общие структуры.
-
-        Вход:
-            result — dict от _read_*_reports.
-            stats — Stats: общие структуры (kiz_by_seller,
-                prices_by_seller, kiz_owners, sold_records_by_seller,
-                skipped_details_by_seller) — создаются/мутируются
-                на месте.
-        """
-        kiz_by_seller = stats.bucket("kiz_by_seller")
-        for seller_name, kiz_set in result["kiz_by_seller"].items():
-            kiz_by_seller.setdefault(seller_name, set()).update(kiz_set)
-        prices_by_seller = stats.bucket("prices_by_seller")
-        for seller_name, prices in result.get(
-            "prices_by_seller", {},
-        ).items():
-            prices_by_seller.setdefault(seller_name, {}).update(prices)
-        kiz_owners = stats.bucket("kiz_owners")
-        for kiz, owners in result["kiz_owners"].items():
-            kiz_owners.setdefault(kiz, []).extend(owners)
-        sold_records_by_seller = stats.bucket(
-            "sold_records_by_seller",
-        )
-        for seller_name, records in result.get(
-            "sold_records", {},
-        ).items():
-            bucket = sold_records_by_seller.setdefault(seller_name, {})
-            for kiz, sold_date in records.items():
-                bucket.setdefault(kiz, sold_date)
-        skipped_details_by_seller = stats.bucket(
-            "skipped_details_by_seller",
-        )
-        for seller_name, details in result["skipped_details"].items():
-            skipped_details_by_seller.setdefault(
-                seller_name, [],
-            ).extend(details)
+        logger.lines(LogComposer.blocks(*blocks), Channel.INFO_LOG)
 
     @staticmethod
     def _log_skipped_details(stats, sellers,
@@ -1043,19 +948,16 @@ class PreparationService:
             details = skipped_details_by_seller.get(seller.name)
             if not details:
                 continue
-            logger.report(f"  Продавец: {seller.name}")
+            rows = []
             for detail in details:
-                if detail["existing_return"]:
-                    return_part = (
-                        f"возврат {detail['existing_return']}"
-                    )
-                else:
-                    return_part = "возврата нет"
-                logger.report(
+                returned = detail["existing_return"]
+                return_part = f"возврат {returned}" if returned else "возврата нет"
+                rows.append(
                     f"    {detail['kiz']}: в базе продажа "
                     f"{detail['existing_sold']}, {return_part}; "
                     f"текущая продажа {detail['sale_date']}"
                 )
+            logger.lines(rows, Channel.REPORT, title=f"  Продавец: {seller.name}")
 
     # ============================================================
     # Приватные методы: разрешение конфликтов
@@ -1073,24 +975,25 @@ class PreparationService:
             logger — LoggerV2.
 
         Роль:
-            Тело — точная копия прежнего блока конфликтов из
-            ExportKizService.export. Никаких новых правил.
+            Группировка по короткому КИЗу. В лог попадает та же запись,
+            которая определила победителя.
         """
         logger.status("Проверка дублей КИЗов между продавцами")
         kiz_owners = stats.bucket("kiz_owners")
         kiz_by_seller = stats.bucket("kiz_by_seller")
 
+        order = {seller.name: i for i, seller in enumerate(sellers)}
         for kiz, owners in kiz_owners.items():
             if len(owners) <= 1:
                 continue
             unique_sellers = {o[0] for o in owners}
             if len(unique_sellers) <= 1:
                 continue
-            winner = self._pick_winner(owners, sellers)
-            if winner is None:
+            winner_owner = BaseMpReportReader.pick_winner(owners, order)
+            if winner_owner is None:
                 continue
+            winner = winner_owner[0]
             stats.inc("conflict_count")
-            winner_owner = next(o for o in owners if o[0] == winner)
             winner_date = (
                 winner_owner[1] if winner_owner[1] else "дата неизвестна"
             )
@@ -1100,7 +1003,7 @@ class PreparationService:
             for loser in unique_sellers:
                 if loser == winner:
                     continue
-                kiz_by_seller[loser].discard(kiz)
+                kiz_by_seller[loser].pop(kiz, None)
                 lost_bucket = stats.bucket("per_seller_lost")
                 lost_bucket[loser] = lost_bucket.get(loser, 0) + 1
                 if winner_owner[2] == 0:
@@ -1112,7 +1015,9 @@ class PreparationService:
                         f"→ оставлен у '{winner}'",
                     )
                 else:
-                    loser_owner = next(o for o in owners if o[0] == loser)
+                    loser_owner = BaseMpReportReader.pick_winner(
+                        (o for o in owners if o[0] == loser), order,
+                    )
                     loser_date = (
                         loser_owner[1] if loser_owner[1]
                         else "дата неизвестна"
@@ -1135,76 +1040,27 @@ class PreparationService:
                 "Этап: Разрешение конфликтов",
                 Channel.REPORT, Channel.INFO_LOG, separator=True,
             )
-            for conflict_line in stats.get("conflict_lines", []):
-                logger.report(conflict_line)
+            logger.lines(stats.get("conflict_lines", ()), Channel.REPORT)
             text = stats.result("conflict_count")
+            details = [
+                f"Всего конфликтов: {conflict_count}",
+                f"Продавцов затронуто: {len(per_seller_lost)}",
+            ]
+            if per_seller_lost:
+                details.extend(["", "По продавцам (потеряно КИЗов):"])
+                details.extend(LogComposer.pairs(
+                    per_seller_lost, order=(seller.name for seller in sellers),
+                    template="  {key}: {value}", skip_empty=True,
+                ))
             logger.summary(
                 f"\n{text}" if text else None,
-                [
-                    f"Всего конфликтов: {conflict_count}",
-                    f"Продавцов затронуто: {len(per_seller_lost)}",
-                    "" if per_seller_lost else None,
-                    (
-                        "По продавцам (потеряно КИЗов):"
-                        if per_seller_lost else None
-                    ),
-                    *[
-                        f"  {seller.name}: "
-                        f"{per_seller_lost[seller.name]}"
-                        for seller in sellers
-                        if seller.name in per_seller_lost
-                    ],
-                ],
+                details,
                 Channel.WARNING_FILE, detail_channels=(Channel.INFO_LOG,),
                 title="\nКонфликты КИЗов между продавцами:",
             )
             stats.drop("conflict_lines")
             stats.drop("per_seller_lost")
             stats.drop("conflict_count")
-
-    @classmethod
-    def _pick_winner(cls, owners, sellers):
-        """Определяет продавца-победителя для конфликтного КИЗа.
-
-        Вход:
-            owners — list[tuple[seller_name: str, date_str: str | None,
-                     source_priority: int]].
-            sellers — list[Seller].
-
-        Выход:
-            str — имя продавца-победителя; None при пустом owners.
-
-        Роль:
-            Т6: ЧЗ МП (src=0) побеждает жёстко, без сравнения дат.
-            Иначе — ключ (дата, -src, -index): позже > раньше,
-            меньше src лучше, меньше индекс в sellers лучше.
-        """
-        if not owners:
-            return None
-
-        seller_names = [s.name for s in sellers]
-
-        def seller_index(name):
-            if name in seller_names:
-                return seller_names.index(name)
-            return len(seller_names)
-
-        chz_owners = [o for o in owners if o[2] == 0]
-        if chz_owners:
-            winner_chz = min(
-                chz_owners, key=lambda o: seller_index(o[0])
-            )
-            return winner_chz[0]
-
-        def sort_key(owner):
-            dt = DateParser.parse_any(
-                owner[1], DateParser.KIZ_FORMATS
-            )
-            if dt is None:
-                dt = datetime.min
-            return (dt, -owner[2], -seller_index(owner[0]))
-
-        return max(owners, key=sort_key)[0]
 
     # ============================================================
     # Приватные методы: финализация
@@ -1216,8 +1072,8 @@ class PreparationService:
 
         Вход:
             stats — Stats: читает kiz_by_seller ({seller_name:
-                set(full_kiz)} после разрешения конфликтов) и
-                sold_records_by_seller ({seller_name: {full_kiz: date}}).
+                {storage_kiz: full_kiz}} после разрешения конфликтов) и
+                sold_records_by_seller ({seller_name: {storage_kiz: date}}).
             logger — LoggerV2.
 
         Выход:
@@ -1225,8 +1081,7 @@ class PreparationService:
 
         Роль:
             Для каждого КИЗа, оставшегося у продавца, берёт дату
-            продажи из отчёта этого продавца, чистит КИЗ до
-            31 символа и складывает в pending. Если даты нет —
+            продажи из отчёта этого продавца и добавляет короткий КИЗ в pending. Если даты нет —
             warning и сегодняшняя дата (как fallback в валидаторе).
         """
         pending: dict = {}
@@ -1235,31 +1090,21 @@ class PreparationService:
         sold_records_by_seller = stats.bucket(
             "sold_records_by_seller",
         )
-        for seller_name, kiz_set in kiz_by_seller.items():
+        for seller_name, full_by_storage in kiz_by_seller.items():
             records = sold_records_by_seller.get(seller_name, {})
-            for full_kiz in kiz_set:
-                sold_date = records.get(full_kiz)
+            for short in full_by_storage:
+                sold_date = records.get(short)
                 if sold_date is None:
                     logger.warning(
-                        f"Нет даты продажи для КИЗа {full_kiz} "
+                        f"Нет даты продажи для КИЗа {short} "
                         f"у продавца '{seller_name}', "
                         f"использую сегодняшнюю"
                     )
                     sold_date = today
-                storage_list = KizUtils.clean_kiz_for_storage(
-                    full_kiz, logger=None,
-                )
-                if not storage_list:
-                    logger.warning(
-                        f"КИЗ {full_kiz} не привёлся к 31 символу, "
-                        f"отложенная запись пропущена"
-                    )
-                    continue
-                pending[storage_list[0]] = sold_date
+                pending[short] = sold_date
         return pending
 
     def _finalize_reports(self, ctx, logger, sellers,
-                          wh_result, wb_result, ozon_result,
                           pending_sold, detected, stats) -> dict:
         """Сохранение цен, буфера, .txt, сводки.
 
@@ -1267,23 +1112,26 @@ class PreparationService:
             ctx — TaskContext.
             logger — LoggerV2.
             sellers — список Seller.
-            wh_result, wb_result, ozon_result — результаты чтения.
             pending_sold — {31-символьный КИЗ: дата} для отложенной
                 записи после ИТОГ.
             detected — dict от _detect_all (для has_any_files).
             stats — Stats: читает kiz_by_seller, prices_by_seller,
                 wb_sellers_with_kiz, missed_files, copied_garbage,
-                processed_returns; пишет successful_txt.
+                processed_returns, added_wh, added_wb, added_ozon;
+                пишет successful_txt и pending_total.
 
         Выход:
             dict {"successful_txt": list, "total_prices": int}.
         """
         prices_by_seller = stats.bucket("prices_by_seller")
         kiz_by_seller = stats.bucket("kiz_by_seller")
+        seller_order = tuple(seller.name for seller in sellers)
 
         # 1. Сохранение цен.
         try:
-            FbsBufferPrices(ctx.processing_dir).save(prices_by_seller)
+            FbsBufferPrices(ctx.processing_dir).accumulate(
+                prices_by_seller, logger, stats=stats,
+            )
             logger.report(
                 f"  Цены сохранены в {FbsBufferPrices.FILENAME}"
             )
@@ -1291,7 +1139,7 @@ class PreparationService:
                 len(p) for p in prices_by_seller.values()
             )
             if total_prices > 0:
-                logger.status("Цены с отчётов WB сохранены")
+                status_text = "Цены с отчётов WB сохранены"
                 wb_sellers_with_kiz = stats.get(
                     "wb_sellers_with_kiz", set(),
                 )
@@ -1300,27 +1148,21 @@ class PreparationService:
                     if seller.name in wb_sellers_with_kiz
                        and not prices_by_seller.get(seller.name)
                 ]
+                price_lines = LogComposer.pairs(
+                    prices_by_seller, order=seller_order,
+                    value_format=len, skip_empty=True,
+                )
+                if no_price_names:
+                    price_lines.append(f"Без цен: {', '.join(no_price_names)}")
                 logger.lines(
-                    [
-                        f"{seller.name}: "
-                        f"{len(prices_by_seller[seller.name])}"
-                        for seller in sellers
-                        if prices_by_seller.get(seller.name)
-                    ]
-                    + (
-                        [f"Без цен: {', '.join(no_price_names)}"]
-                        if no_price_names else []
-                    ),
-                    Channel.INFO_LOG, indent=2,
+                    price_lines, Channel.INFO_LOG, indent=2,
                     title="\nСохранение цен из отчётов WB:",
                 )
             else:
-                logger.status("Цены с отчётов WB не обнаружены")
-        except (IOError, OSError) as e:
-            logger.critical(
-                f"Не удалось сохранить {FbsBufferPrices.FILENAME}: {e}",
-                can_influence=False,
-            )
+                status_text = "Цены с отчётов WB не обнаружены"
+            logger.status(status_text)
+        except OSError as error:
+            raise OSError(f"Не удалось сохранить {FbsBufferPrices.FILENAME}: {error}") from error
         # 1.1. Сохранение отложенной записи.
         try:
             FbsBufferKiz(ctx.processing_dir).save(pending_sold)
@@ -1329,58 +1171,46 @@ class PreparationService:
                     f"  Отложенная запись сохранена: "
                     f"{len(pending_sold)}"
                 )
-        except (IOError, OSError) as e:
-            logger.critical(
-                f"Не удалось сохранить {FbsBufferKiz.FILENAME}: {e}",
-                can_influence=False,
-            )
+        except OSError as error:
+            raise OSError(f"Не удалось сохранить {FbsBufferKiz.FILENAME}: {error}") from error
         # 2. Запись .txt по продавцам.
         logger.fanout(
             "Сохранение текстовых файлов",
             Channel.REPORT, separator=True,
         )
-        for seller_name, kiz_set in kiz_by_seller.items():
-            if not kiz_set:
-                logger.status(
-                    f"Нет КИЗов для продавца {seller_name}"
-                )
-                logger.report(
-                    f"  {seller_name}: нет КИЗов – файл не создан"
+        saved_txt = {}
+        for seller_name, full_by_storage in kiz_by_seller.items():
+            if not full_by_storage:
+                logger.fanout(
+                    f"{seller_name}: нет КИЗов, TXT не создан",
+                    Channel.STATUS, Channel.REPORT,
                 )
                 continue
             txt_path = ctx.processing_dir / f"{seller_name}.txt"
             ok = TextFileWriter.write(
-                txt_path, header=None, items=sorted(kiz_set),
+                txt_path, header=None, items=sorted(full_by_storage.values()),
                 logger=logger,
             )
             if ok:
-                logger.status(
-                    f"Файл для обработки по продавцу {seller_name} готов"
-                )
                 stats.add("successful_txt", txt_path.name)
-            logger.report(
-                f"  {seller_name}: сохранено {len(kiz_set)} КИЗов "
-                f"в {txt_path.name}"
-            )
+                saved_txt[seller_name] = len(full_by_storage)
+                logger.fanout(
+                    f"{txt_path.name}: сохранено КИЗов — {len(full_by_storage)}",
+                    Channel.STATUS, Channel.REPORT,
+                )
 
-        successful_txt = stats.get("successful_txt", [])
-        if successful_txt:
-            logger.lines(
-                successful_txt, Channel.INFO_LOG, indent=2,
-                title="\nСозданы файлы для обработки:",
-            )
+        logger.lines(
+            stats.get("successful_txt", ()),
+            Channel.INFO_LOG, indent=2,
+            title="\nСозданы файлы для обработки:",
+        )
 
         # 3. Пропущенные файлы.
-        missed_files = stats.get("missed_files", [])
-        if missed_files:
-            logger.lines(
-                [
-                    f"{file_name} ({reason})"
-                    for file_name, reason in missed_files
-                ],
-                Channel.INFO_LOG, indent=2,
-                title="\nПропущено файлов:",
-            )
+        logger.lines(
+            (f"{name} ({reason})" for name, reason in stats.get("missed_files", ())),
+            Channel.INFO_LOG, indent=2,
+            title="\nПропущено файлов:",
+        )
 
         # 4. Продавцы без отчётов / сохранено КИЗов — только на непустом прогоне.
         has_any_files = bool(detected)
@@ -1397,32 +1227,23 @@ class PreparationService:
                 )
 
             logger.lines(
-                [
-                    f"{seller.name}: {len(kiz_by_seller[seller.name])}"
-                    for seller in sellers
-                    if kiz_by_seller.get(seller.name)
-                ],
+                LogComposer.pairs(saved_txt, order=seller_order, skip_empty=True),
                 Channel.INFO_LOG, indent=2,
                 title="\nСохранено КИЗов по продавцам:",
             )
 
         # 5. Сводка собранных к записи КИЗов.
-        sources = (
-            ("Из отчётов со склада", wh_result["added"]),
-            ("Из отчётов WB", wb_result["added"]),
-            ("Из отчётов Ozon", ozon_result["added"]),
-            ("Всего к записи", len(pending_sold)),
-        )
-        lines = [f"{label}: {count}" for label, count in sources if count]
-        lines.extend(stats.results("copied_garbage", "processed_returns"))
+        stats["pending_total"] = len(pending_sold)
         logger.lines(
-            lines, Channel.INFO_LOG, indent=2,
+            stats.results(
+                "added_wh", "added_wb", "added_ozon",
+                "pending_total", "kiz_processed",
+                "copied_garbage", "processed_returns",
+            ),
+            Channel.INFO_LOG, indent=2,
             title="\nСобрано к записи в базу КИЗов:",
         )
 
-        logger.status(
-            "Обработайте файлы в BestMark и переходите к следующему этапу"
-        )
         logger.fanout(
             "Выгрузка завершена",
             Channel.REPORT, separator=True,
@@ -1439,7 +1260,7 @@ class DataVerificationService:
     """Необязательный сервис проверки.
 
     Сверяет КИЗы из отчётов с пулом КИЗов файла продавца (BestMark / ИТОГ).
-    Режим (final / processing) определяется автоматически. Не пишет
+    Источник (final / processing) передаёт вызывающее окно. Не пишет
     в used_kiz.json — работает через KizValidator(dry_run=True,
     ignore_existing=True).
     """
@@ -1454,12 +1275,22 @@ class DataVerificationService:
         self.kiz_validator = kiz_validator
         self._log_manager_v2 = log_manager_v2
 
-    def verify(self, target_dir, sellers) -> None:
+    @staticmethod
+    def available_sources(target_dir, sellers):
+        """Определяет доступность файлов BestMark и ИТОГов."""
+        root, stamp = TaskContext.resolve_work_folder(target_dir, "ЧЗ_МП_{date}")
+        return (
+            any((root / "Обработка" / f"{s.name}.xlsx").is_file() for s in sellers),
+            any((root / f"ИТОГ {s.name} {stamp}.xlsx").is_file() for s in sellers),
+        )
+
+    def verify(self, target_dir, sellers, *, source: str) -> None:
         """Запускает проверку данных.
 
         Вход:
             target_dir — корень рабочей папки.
             sellers — список Seller с восстановленными .brands.
+            source — processing для BestMark, final для ИТОГов.
         """
         # ============================================================
         # Фаза 1. Контекст, логгер, загрузка базы.
@@ -1486,21 +1317,15 @@ class DataVerificationService:
         logger.status("Загрузка базы КИЗов для валидации")
         try:
             self.kiz_validator.load()
-            if self.kiz_validator.storage.count() > 0:
-                logger.info(
-                    "Загружены сохранённые данные по ранее "
-                    "списанным КИЗам"
-                )
-            else:
-                logger.info(
-                    "Не получилось загрузить данные — валидация "
-                    "без сохранённой базы"
-                )
+            has_data = self.kiz_validator.storage.count() > 0
         except Exception:
-            logger.info(
-                "Не получилось загрузить данные — валидация "
-                "без сохранённой базы"
-            )
+            has_data = False
+
+        if has_data:
+            info_text = "Загружены сохранённые данные по ранее списанным КИЗам"
+        else:
+            info_text = "Не получилось загрузить данные — валидация без сохранённой базы"
+        logger.info(info_text)
 
         validator = KizValidator(
             self.kiz_validator.storage,
@@ -1511,54 +1336,39 @@ class DataVerificationService:
         # ============================================================
         # Фаза 2. Определение режима.
         # ============================================================
-        intent_mode = "processing"
-        for seller in sellers:
-            final_name = f"ИТОГ {seller.name} {ctx.date_str}.xlsx"
-            if (ctx.work_folder / final_name).is_file():
-                intent_mode = "final"
-                break
+        description = "файлы BestMark" if source == "processing" else "итоговые файлы"
+        if all(self.available_sources(target_dir, sellers)):
+            logger.report("В рабочей папке обнаружены файлы BestMark и итоговые файлы.")
+        logger.fanout(f"Источник проверки: {description}.", Channel.INFO_LOG, Channel.REPORT)
 
         logger.debug(
-            f"verify: старт, sellers={len(sellers)}, mode={intent_mode}"
+            f"verify: старт, sellers={len(sellers)}, mode={source}"
         )
 
         # ============================================================
         # Фаза 3. Этап 1 (только processing).
         # ============================================================
-        if intent_mode == "final":
+        if source == "final":
             logger.debug("verify: режим final, пропускаю этап 1")
         else:
             for seller in sellers:
                 txt_path = ctx.processing_dir / f"{seller.name}.txt"
                 xlsx_path = ctx.processing_dir / f"{seller.name}.xlsx"
 
-                match (txt_path.is_file(), xlsx_path.is_file()):
-                    case (False, True):
-                        logger.debug(
-                            f"Этап 1: {seller.name} — txt нет, xlsx есть"
-                        )
-                    case (True, True):
-                        logger.debug(
-                            f"Этап 1: {seller.name} — оба файла есть"
-                        )
-                    case (False, False):
-                        logger.debug(
-                            f"Этап 1: {seller.name} — ни txt, ни xlsx"
-                        )
-                    case (True, False):
-                        stats.add_unique("missing_names", seller.name)
+                has_txt, has_xlsx = txt_path.is_file(), xlsx_path.is_file()
+                if has_txt and not has_xlsx:
+                    stats.add_unique("missing_names", seller.name)
+                logger.debug(f"verify: seller={seller.name}, txt={has_txt}, xlsx={has_xlsx}")
 
         if stats.get("missing_names"):
-            logger.status("Не все txt файлы проведены через BestMark")
-            for seller in sellers:
-                if seller.name in stats["missing_names"]:
-                    logger.report(
-                        f" {seller.name}: txt есть, xlsx "
-                        f"отсутствует — стоп"
-                    )
-            logger.report(
-                "Проверка прервана: не все txt проведены "
-                "через BestMark"
+            logger.fanout(
+                "Проверка прервана: не все TXT обработаны в BestMark",
+                Channel.STATUS, Channel.REPORT,
+            )
+            logger.lines(
+                (f" {seller.name}: txt есть, xlsx отсутствует — стоп"
+                 for seller in sellers if seller.name in stats["missing_names"]),
+                Channel.REPORT,
             )
             logger.info(
                 f"\nОбработанные файлы отсутствуют: "
@@ -1572,7 +1382,7 @@ class DataVerificationService:
         # ============================================================
 
         for seller in sellers:
-            if intent_mode == "final":
+            if source == "final":
                 seller_path = (
                     ctx.work_folder
                     / f"ИТОГ {seller.name} {ctx.date_str}.xlsx"
@@ -1581,9 +1391,9 @@ class DataVerificationService:
                 seller_path = ctx.processing_dir / f"{seller.name}.xlsx"
 
             if not seller_path.is_file():
-                logger.status(f"Пропуск {seller.name}: файла нет")
-                logger.report(
-                    f" {seller.name}: файла для проверки нет — пропуск"
+                logger.fanout(
+                    f"{seller.name}: файл для проверки не найден, продавец пропущен",
+                    Channel.STATUS, Channel.REPORT,
                 )
                 stats.add_unique("missing_seller_files", seller.name)
                 continue
@@ -1598,28 +1408,22 @@ class DataVerificationService:
                     description="файл проверки",
                 )
                 if wb is None:
-                    logger.critical(
-                        f"Ошибка чтения файла продавца {seller.name}: "
-                        f"не открылся",
-                        can_influence=False,
-                    )
-                    stats.add_unique("missing_seller_files", seller.name)
+                    stats.add_unique("unreadable_seller_files", seller.name)
                     continue
 
                 sheet = wb.active
-                for row in sheet.iter_rows(min_row=2, values_only=True):
-                    if len(row) >= PriceFiller.KIZ_COL:
-                        kiz_val = row[PriceFiller.KIZ_COL - 1]
-                        if kiz_val is not None:
-                            k_str = str(kiz_val).strip()
-                            if k_str and k_str != PriceFiller.HEADER_KIZ:
-                                pool.add(k_str)
+                report = BestMarkReport(sheet)
+                for (kiz_val,) in report.iter_values("kiz"):
+                    if kiz_val is not None:
+                        k_str = str(kiz_val).strip()
+                        if k_str and k_str != PriceFiller.HEADER_KIZ:
+                            pool.add(k_str)
             except Exception as e:
                 logger.critical(
                     f"Ошибка чтения файла продавца {seller.name}: {e}",
                     can_influence=False,
                 )
-                stats.add_unique("missing_seller_files", seller.name)
+                stats.add_unique("unreadable_seller_files", seller.name)
                 continue
 
             finally:
@@ -1628,6 +1432,9 @@ class DataVerificationService:
                         wb.close()
                     except Exception:
                         pass
+
+            if not pool:
+                stats.add_unique("empty_seller_files", seller.name)
 
             # Поиск отчётов.
             safe_seller = TextUtils.sanitize_filename(
@@ -1678,7 +1485,7 @@ class DataVerificationService:
                         case _:
                             reader = WarehouseReportReader
 
-                    result = reader.read(path, sellers, validator, logger)
+                    result = reader.read(path, sellers, validator, logger, stats=stats)
 
                     if result.reason is not None or result.data is None:
                         reason = result.reason or "не прочитан"
@@ -1704,13 +1511,7 @@ class DataVerificationService:
                         f"проверено до 3 вхождений"
                     )
                     found = 0
-                    for full_kiz in data.full_kizs:
-                        storage = KizUtils.clean_kiz_for_storage(
-                            full_kiz, logger=None,
-                        )
-                        if not storage:
-                            continue
-                        k = storage[0]
+                    for k in data.full_by_storage:
                         if k in pool:
                             pool.discard(k)
                             found += 1
@@ -1719,28 +1520,17 @@ class DataVerificationService:
 
                     match found:
                         case 3:
-                            logger.report(
-                                f" Отчёт {path.name}: 3 вхождения, "
-                                f"признан полностью проверенным"
-                            )
+                            report_text = "3 вхождения, признан полностью проверенным"
                         case 2:
-                            logger.report(
-                                f" Отчёт {path.name}: 2 вхождения, "
-                                f"признан относительно проверенным"
-                            )
+                            report_text = "2 вхождения, признан относительно проверенным"
                         case 1:
-                            logger.report(
-                                f" Отчёт {path.name}: 1 вхождение, "
-                                f"признан сомнительно проверенным"
-                            )
+                            report_text = "1 вхождение, признан сомнительно проверенным"
                         case _:
-                            logger.report(
-                                f" Отчёт {path.name}: внимание, "
-                                f"вхождений нет"
-                            )
+                            report_text = "внимание, вхождений нет"
                             stats.bucket("no_matched").setdefault(
                                 seller.name, [],
                             ).append(path.name)
+                    logger.report(f" Отчёт {path.name}: {report_text}")
 
                     stats.inc("checked_reports")
                 except Exception as e:
@@ -1762,19 +1552,19 @@ class DataVerificationService:
         # Фаза 5. Пустой вход.
         # ============================================================
         if not stats.get("checked_sellers"):
-            logger.status("Файлов для проверки нет")
-            logger.report("Проверка завершена без данных")
-            logger.info(
-                "\nФайлов нет: либо были удалены, либо не требуются "
-                "списывать КИЗы."
-            )
-            return
+            if stats.get("unreadable_seller_files"):
+                logger.fanout(
+                    "Не удалось прочитать файлы продавцов для проверки",
+                    Channel.STATUS, Channel.REPORT, Channel.INFO_LOG,
+                )
+            else:
+                logger.fanout(
+                    "Нет доступных файлов для проверки.",
+                    Channel.STATUS, Channel.REPORT, Channel.INFO_LOG,
+                )
 
-        # ============================================================
-        # Фаза 6. Финальные info-блоки.
-        # ============================================================
-        logger.fanout("", Channel.INFO_LOG, separator=True)
-
+        # Фаза 6. Финальные информационные блоки.
+        blocks = []
         seller_order = tuple(seller.name for seller in sellers)
         seller_groups = partial(
             LogComposer.grouped, order=seller_order,
@@ -1793,11 +1583,9 @@ class DataVerificationService:
                 ]
                 for name in seller_order if name in missing_reports
             }
-            logger.lines(
-                seller_groups(filenames, title="Отсутствующие отчёты:", item_indent=1),
-                Channel.INFO_LOG,
-            )
-            logger.info("")
+            blocks.append(seller_groups(
+                filenames, title="Отсутствующие отчёты:", item_indent=1,
+            ))
 
         for key, title in (
             ("no_expected_matches", "Отчёты в которых не должно было быть "
@@ -1806,15 +1594,16 @@ class DataVerificationService:
         ):
             reports = stats.bucket(key)
             if reports:
-                logger.lines(seller_groups(reports, title=title), Channel.INFO_LOG)
-                logger.info("")
+                blocks.append(seller_groups(reports, title=title))
 
-        missing_seller_files = stats.get("missing_seller_files", set())
-        if missing_seller_files:
-            lines = ["Продавцы без файла для проверки:"]
-            lines.extend(f" {name}" for name in seller_order if name in missing_seller_files)
-            logger.lines(lines, Channel.INFO_LOG)
-            logger.info("")
+        for key, title in (
+            ("missing_seller_files", "Продавцы без файла для проверки:"),
+            ("unreadable_seller_files", "Не удалось прочитать файлы продавцов:"),
+            ("empty_seller_files", "В файлах продавцов нет КИЗов для сверки:"),
+        ):
+            names = stats.get(key)
+            if names:
+                blocks.append([title] + [f" {name}" for name in seller_order if name in names])
 
         unreadable_reports = stats.bucket("unreadable_reports")
         if unreadable_reports:
@@ -1825,10 +1614,11 @@ class DataVerificationService:
                 ),
                 item_indent=1,
             )
-            logger.lines(lines, Channel.INFO_LOG)
-            logger.info("")
+            blocks.append(lines)
 
-        logger.fanout("", Channel.INFO_LOG, separator=True)
+        logger.lines(LogComposer.blocks(*blocks), Channel.INFO_LOG)
+        if not stats.get("checked_sellers"):
+            return
 
         # ============================================================
         # Фаза 7. Финал.
@@ -1847,16 +1637,9 @@ class FinalProcessingService:
     """Сервис обработки предитоговых файлов и формирования продаж.
 
     Роль:
-        Один проход по продавцам выполняет три задачи:
-            1. Фильтрация строк (статус «В ОБОРОТЕ» + допустимый
-               владелец) с перезаписью файла на месте.
-            2. Сбор {kiz: (norm_brand, raw_brand)} из всех
-               отфильтрованных файлов (первое вхождение).
-            3. Формирование файлов продаж: для каждой строки, где
-               владелец ≠ текущий продавец, add_sale_row.
-        Затем — удаление записей из used_kiz.json по брендам
-        requires_saving=False, разрешение дублей КИЗов в папке
-        «Продажи», сводка.
+        Работает с копиями BestMark, формирует продажи, проставляет цены.
+        Подтверждает продажу только после сохранения результата продавца.
+        Исключения по статусу, владельцу и бренду относятся только к буферу.
 
     Публичный API:
         completion(target_dir, sellers).
@@ -1864,6 +1647,15 @@ class FinalProcessingService:
 
     # Подписи для Stats.result(): {ключ: [подпись, ...]}.
     _STAT_LABELS = {
+        "pending_loaded": ["Загружено из буфера"],
+        "pending_status": ["Исключено по статусу"],
+        "pending_owner": ["Исключено по владельцу"],
+        "pending_brand": ["Исключено по бренду"],
+        "pending_withdrawn": ["Выбывших оставлено в очереди"],
+        "pending_missing": ["Не обнаружено в BestMark"],
+        "pending_approved": ["Подготовлено к записи"],
+        "pending_written": ["Записано в БД"],
+        "pending_remaining": ["Осталось в буфере"],
         "files_found": ["Файлов найдено"],
         "files_not_found": ["Файлов не найдено"],
         "files_not_opened": ["Файлов не открылось"],
@@ -1879,7 +1671,10 @@ class FinalProcessingService:
         "sale_row_errors": ["Ошибок записи продаж"],
         "sellers_without_kiz": ["Продавцы без КИЗов после фильтрации"],
         "sellers_processed": ["Продавцов обработано"],
-        "sellers_skipped_ready": ["Пропущено (ИТОГ уже готов)"],
+        "merged_files": ["Дополнено файлов"],
+        "merged_added": ["Добавлено КИЗов"],
+        "merged_repeated": ["Повторных КИЗов"],
+        "merged_updated": ["Обновлено цен"],
         "sellers_skipped_no_file": ["Пропущено (нет файла)"],
         "sellers_skipped_no_requester": [
             "Пропущено (нет UI-callback)",
@@ -1888,9 +1683,18 @@ class FinalProcessingService:
             "Пропущено (отменено пользователем)",
         ],
         "sellers_with_error": ["Обработано с ошибкой"],
-        "total_gtins_in_prices": ["Всего GTIN в ценах"],
-        "total_skipped_already_priced": ["Пропущено (цена уже стоит)"],
-        "total_skipped_no_gtin": ["Пропущено (нет GTIN)"],
+        "brand_total": ["КИЗов очереди на проверке бренда"],
+        "brand_base": ["Из них есть в базе"],
+        "brand_empty_brand": ["С пустым брендом"],
+        "brand_unknown_brand": ["С неизвестным брендом"],
+        "brand_unique_recognized": ["Распознано уникальных брендов"],
+        "brand_saved": ["сохранено", "requires_saving=True → сохранено"],
+        "brand_deleted": ["исключено из очереди", "requires_saving=False → исключено из очереди"],
+        "calculated_prices": ["Всего"],
+        "saved_new_prices": ["Цен в новых строках"],
+        "saved_updated_prices": ["Обновлено прежних цен"],
+        "preserved_prices": ["Повторов без изменения цены"],
+        "saved_total_rows": ["Всего строк с ценой в сохранённых результатах"],
     }
 
     def __init__(self, kiz_validator, log_manager_v2,
@@ -1900,7 +1704,7 @@ class FinalProcessingService:
         """Конструктор.
 
         Вход:
-            kiz_validator — KizValidator (load, batch, remove_kizs).
+            kiz_validator — KizValidator (load, merge_sales).
             log_manager_v2 — LogManagerV2, фабрика логгеров V2.
             brand_unknown_resolver — Callable[[dict], dict] | None.
                 Callback UI-разрешения неизвестных брендов.
@@ -1917,60 +1721,12 @@ class FinalProcessingService:
         self._duplicate_keeper_resolver = duplicate_keeper_resolver
         self._price_requester = price_requester
 
-    def _load_prices_from_json(self, processing_dir, logger) -> dict:
-        """Читает цены из буфера FbsBufferPrices.
-
-        Вход:
-            processing_dir — папка «Обработка» рабочей папки.
-            logger — LoggerV2 для сообщения об отсутствии файла.
-
-        Выход:
-            dict {seller_name: {storage_kiz: price}} или {}.
-
-        Роль:
-            Тонкая обёртка над FbsBufferPrices.load(): добавляет
-            только report-сообщение при пустом результате. Ошибки
-            чтения FbsBufferPrices глотает сам и возвращает {}.
-        """
-        data = FbsBufferPrices(processing_dir).load()
+    def _load_prices_from_json(self, processing_dir, logger):
+        """Читает все цены и цены текущей сессии из одного файла."""
+        data, current = FbsBufferPrices(processing_dir).load_prices()
         if not data:
-            logger.report(
-                f"  {FbsBufferPrices.FILENAME} не найден или пуст – "
-                f"цены не будут применены"
-            )
-        return data
-
-    @staticmethod
-    def _collect_invalid_owners(sheet, allowed_owners) -> dict:
-        """Собирает владельцев КИЗов, отсутствующих в списке продавцов.
-
-        Вход:
-            sheet — лист предитогового файла продавца (openpyxl).
-            allowed_owners — set нормализованных `Seller.company`.
-
-        Выход:
-            dict {сырое имя владельца: количество строк};
-            пустой владелец — ключ "(пусто)".
-
-        Роль: обходит все строки листа (с 2-й), владелец — столбец 12
-              (1-based). Значения — как написано в файле, без
-              нормализации; сравнение с allowed_owners — по
-              TextUtils.normalize.
-        """
-        counts = Stats()
-        for row in sheet.iter_rows(min_row=2, values_only=True):
-            owner_val = row[11] if len(row) > 11 else None
-            owner_str = (
-                str(owner_val).strip() if owner_val is not None else ""
-            )
-            if not owner_str:
-                key = "(пусто)"
-            elif TextUtils.normalize(owner_str) in allowed_owners:
-                continue
-            else:
-                key = owner_str
-            counts.inc(key)
-        return counts
+            logger.report(f"  {FbsBufferPrices.FILENAME} не найден или пуст – цены не будут применены")
+        return data, current
 
     def completion(self, target_dir, sellers, saved_prices=None,
                    signers=None) -> dict:
@@ -2017,54 +1773,52 @@ class FinalProcessingService:
         logger.report(f"Рабочая папка: {ctx.work_folder}")
         stats = Stats(labels=self._STAT_LABELS)
         logger.status("Загрузка базы КИЗов для валидации")
-        try:
-            self.kiz_validator.load()
-            if self.kiz_validator.storage.count() > 0:
-                logger.info(
-                    "Загружены сохранённые данные по ранее "
-                    "списанным КИЗам"
-                )
-            else:
-                logger.info(
-                    "Не получилось загрузить данные — валидация "
-                    "без сохранённой базы"
-                )
-        except Exception:
-            logger.info(
-                "Не получилось загрузить данные — валидация "
-                "без сохранённой базы"
-            )
-
-        pending_sold = FbsBufferKiz(ctx.processing_dir).load()
-        if pending_sold:
-            logger.info(
-                f"\nОтложенная запись: {len(pending_sold)} КИЗов"
-            )
+        self.kiz_validator.load(strict=True)
+        if self.kiz_validator.storage.count():
+            info_text = "Загружены сохранённые данные по ранее списанным КИЗам"
         else:
-            logger.info("\nОтложенная запись: буфер пуст")
+            info_text = "База КИЗов пуста"
+        logger.info(info_text)
+
+        buffer = FbsBufferKiz(ctx.processing_dir)
+        pending_sold = buffer.load()
+        processing: dict[str, KizProcessingData] = {}
+        reports_complete = True
+        stats.inc("pending_loaded", len(pending_sold))
+        working_files = {}
+        completed = set()
+        if pending_sold:
+            info_text = f"\nОтложенная запись: {len(pending_sold)} КИЗов"
+        else:
+            info_text = (
+                "Очередь КИЗов отсутствует. "
+                "Обработка выполняется без записи в базу данных."
+            )
+        logger.info(info_text)
 
         logger.status("Загрузка цен из отчётов WB")
-        all_prices = self._load_prices_from_json(ctx.processing_dir, logger)
+        all_prices, current_prices = self._load_prices_from_json(ctx.processing_dir, logger)
         if all_prices:
-            logger.info(
-                f"\nЦены из отчётов WB загружены: "
-                f"{len(all_prices)} продавцов"
-            )
+            info_text = f"\nЦены из отчётов WB загружены: {len(all_prices)} продавцов"
         else:
-            logger.info(
+            info_text = (
                 "\nЦены из отчётов WB не обнаружены — средние "
                 "будут взяты из сохранённых или запрошены"
             )
+        logger.info(info_text)
+
 
         allowed_companies = Matcher.keys(sellers, "company")
-        sales_gen = SalesFileGenerator(ctx.sales_dir, logger=logger)
+        sales_gen = SalesFileGenerator(ctx.sales_dir, logger=logger, skip_existing=True)
 
         # ============================================================
         # Фаза 2. Единый цикл по продавцам с предзаполнением цен.
         # ============================================================
         for seller in sellers:
-            file_path = ctx.processing_dir / f"{seller.name}.xlsx"
-            if not file_path.is_file():
+            source = ctx.processing_dir / f"{seller.name}.xlsx"
+            if not source.is_file():
+                if source.with_suffix(".txt").is_file():
+                    reports_complete = False
                 stats.inc("files_not_found")
                 stats.add("sellers_without_files", seller.name)
                 logger.report(
@@ -2074,9 +1828,17 @@ class FinalProcessingService:
                 continue
 
             stats.inc("files_found")
-            logger.status(f"Обработка файла: {seller.name}.xlsx")
-            logger.report(
-                f"Обработка КИЗов файла продавца: {seller.name}"
+            file_path = FileHelper.available_path(ctx.work_folder / source.name)
+            copied = FileHelper.copy_file_with_log(
+                source, file_path, logger, description="копия BestMark", overwrite=False,
+            )
+            if copied["status"] != "copied":
+                reports_complete = False
+                stats.inc("sellers_with_error")
+                continue
+            logger.fanout(
+                f"Обработка КИЗов в файле {file_path.name}",
+                Channel.STATUS, Channel.REPORT,
             )
 
             price_map = all_prices.get(seller.name, {})
@@ -2087,15 +1849,8 @@ class FinalProcessingService:
             )
             if wb is None:
                 stats.inc("files_not_opened")
+                reports_complete = False
                 continue
-
-            filtered_rows = []
-            filter_stats = {
-                "status": {}, "owner": {},
-                "total_kept": 0, "total_removed": 0,
-            }
-            headers: list = []
-            original_sheet_title = ""
 
             try:
                 sheet = wb.active
@@ -2107,37 +1862,37 @@ class FinalProcessingService:
                     continue
 
                 original_sheet_title = sheet.title
-                headers = [cell.value for cell in sheet[1]]
-
-                filtered_rows, filter_stats = (
-                    ExcelHelper.filter_and_clean_rows(
-                        sheet,
-                        status_col=4,
-                        owner_col=12,
-                        allowed_owners=allowed_companies,
-                        required_status="В ОБОРОТЕ",
+                try:
+                    headers, filtered_rows, filter_stats, file_data = BestMarkSalesReader.read(
+                        sheet, allowed_companies, seller=seller.name,
                     )
+                except (KeyError, ValueError) as error:
+                    reports_complete = False
+                    stats.inc("sellers_with_error")
+                    logger.critical(f"Ошибка чтения файла продавца {seller.name}: {error}")
+                    continue
+                KizUtils.merge_processing(
+                    processing, file_data, allowed_keys=pending_sold,
+                    priority_status="ВЫБЫЛ", priority_reason="владелец",
                 )
-                stats.inc(
-                    "total_rows_sum",
-                    filter_stats['total_kept']
-                    + filter_stats['total_removed'],
-                )
-                stats.inc("total_kept_sum", filter_stats['total_kept'])
+                del file_data
+                kept = filter_stats["total_kept"]
+                stats.inc_many({
+                    "total_rows_sum": kept + filter_stats["total_removed"],
+                    "total_kept_sum": kept,
+                })
 
                 if filter_stats['status']:
                     stats.bucket("status_counts_by_seller")[
                         seller.name
                     ] = filter_stats['status']
-                owner_counts = self._collect_invalid_owners(
-                    sheet, allowed_companies,
-                )
+                owner_counts = filter_stats["owner"]
                 if owner_counts:
                     stats.bucket("owner_counts_by_seller")[
                         seller.name
                     ] = owner_counts
 
-                if filter_stats['total_kept'] == 0:
+                if kept == 0:
                     stats.add("sellers_without_kiz", seller.name)
                 logger.report(
                     f" Всего строк: {sheet.max_row - 1}"
@@ -2146,17 +1901,16 @@ class FinalProcessingService:
                     ("Удалено по статусу:", filter_stats["status"]),
                     ("Удалено по владельцу:", owner_counts),
                 ):
-                    if counts:
-                        logger.report(title)
-                        for line in LogComposer.pairs(
-                            counts, order=sorted(counts, key=str.lower),
-                            template="\t{key}: {value}",
-                        ):
-                            logger.report(line)
+                    logger.lines(
+                        LogComposer.pairs(
+                            counts, order=sorted(counts, key=str.lower), skip_empty=True,
+                        ),
+                        Channel.REPORT, title=title, indent=4,
+                    )
                 logger.report(
-                    f" Сохранено: {filter_stats['total_kept']} строк"
+                    f" После фильтрации осталось: {kept} строк"
                 )
-                if filter_stats['total_kept'] == 0:
+                if kept == 0:
                     logger.report(
                         " Нет строк для сохранения – файл будет "
                         "очищен (только заголовки)"
@@ -2164,30 +1918,31 @@ class FinalProcessingService:
             finally:
                 wb.close()
 
+            stage1_count = 0
             rows_for_write = []
             for _, values in filtered_rows:
                 new_values = list(values)
                 if PriceFiller.apply_price_from_map(new_values, price_map):
-                    stage1_bucket = stats.bucket("per_seller_stage1")
-                    stage1_bucket[seller.name] = (
-                            stage1_bucket.get(seller.name, 0) + 1
-                    )
-                    stats.inc("total_stage1")
+                    stage1_count += 1
                 rows_for_write.append(new_values)
 
-            WorkbookWriter.overwrite(
+            if stage1_count:
+                stats.bucket("per_seller_stage1")[seller.name] = stage1_count
+                stats.inc("total_stage1", stage1_count)
+
+            if not WorkbookWriter.overwrite(
                 file_path, headers, rows_for_write,
                 sheet_name=original_sheet_title, logger=logger,
-            )
-            if stats.bucket("per_seller_stage1").get(seller.name, 0):
-                logger.report(
-                    f" Установлено цен из отчёта: "
-                    f"{stats['per_seller_stage1'][seller.name]}"
-                )
-            if filter_stats['total_kept']:
+            ):
+                stats.inc("sellers_with_error")
+                continue
+            working_files[seller.name] = (file_path, bool(rows_for_write))
+            if stage1_count:
+                logger.report(f" Установлено цен из отчёта: {stage1_count}")
+            if kept:
                 logger.info(
                     f"\nОбработка КИЗов файла: {seller.name}.xlsx — "
-                    f"сохранено {filter_stats['total_kept']} строк"
+                    f"сохранено {kept} строк"
                 )
 
             for row_idx, values in filtered_rows:
@@ -2199,13 +1954,6 @@ class FinalProcessingService:
                         f"(нет КИЗа или владельца) – пропущена"
                     )
                     continue
-
-                brand_bucket = stats.bucket("kiz_to_brand_data")
-                if parsed.kiz not in brand_bucket:
-                    brand_bucket[parsed.kiz] = (
-                        TextUtils.normalize(parsed.brand),
-                        parsed.brand,
-                    )
 
                 owner_seller = Matcher.first(sellers, "company",
                                              parsed.owner_company
@@ -2242,26 +1990,17 @@ class FinalProcessingService:
                     )
                     continue
 
-                created_bucket = stats.bucket("per_receiver_created")
-                per_seller_created = created_bucket.setdefault(
-                    seller.name, {},
-                )
-                per_seller_created[owner_seller.name] = (
-                        per_seller_created.get(owner_seller.name, 0) + 1
-                )
-                stats.bucket("per_receiver_inn")[seller.name] = seller.inn
-
+        sales_gen.report_repeats()
         # Info-сводка по обработке файлов.
+        file_lines = stats.results(
+            "files_found", "files_not_found", "files_not_opened",
+            "files_empty", "total_rows_sum", "total_kept_sum",
+            "sellers_without_files",
+        )
+        if sellers:
+            file_lines.insert(0, f"Продавцов в справочнике: {len(sellers)}")
         logger.lines(
-            [
-                f"Продавцов обработано: {len(sellers)}" if sellers else None,
-                *stats.results(
-                    "files_found", "files_not_found", "files_not_opened",
-                    "files_empty", "total_rows_sum", "total_kept_sum",
-                    "sellers_without_files",
-                ),
-            ],
-            Channel.INFO_LOG, indent=2,
+            file_lines, Channel.INFO_LOG, indent=2,
             title="\nОбработка файлов продавцов:",
         )
 
@@ -2279,15 +2018,6 @@ class FinalProcessingService:
         # ============================================================
         # Фаза 3. Фильтрация по брендам.
         # ============================================================
-        base_keys = self.kiz_validator.storage.full_kizs()
-        pending_keys = set(pending_sold)
-        used_kiz_keys = base_keys | pending_keys
-        kiz_to_brand_data = stats.bucket("kiz_to_brand_data")
-        intersection = {
-            k: v for k, v in kiz_to_brand_data.items()
-            if k in used_kiz_keys
-        }
-
         seen_names: set = set()
         unique_brands: list = []
         for seller in sellers:
@@ -2296,17 +2026,10 @@ class FinalProcessingService:
                     seen_names.add(brand.name)
                     unique_brands.append(brand)
 
-        brand_key_to_brand = TextUtils.build_key_mapping(
-            unique_brands,
-            key_extractor=lambda b: b.get_all_keys(),
-            logger=logger,
-        )
-
-        total_in_files = len(kiz_to_brand_data)
-
-        to_delete, removal_stats, brands_unknown = (
+        excluded_brands, removal_stats, brands_unknown = (
             KizUtils.filter_for_removal(
-                intersection, brand_key_to_brand, logger=logger,
+                ((kiz, item.brand) for kiz, item in KizUtils.iter_eligible(processing)),
+                unique_brands, logger=logger,
             )
         )
 
@@ -2314,48 +2037,54 @@ class FinalProcessingService:
             "Сводка по фильтрации КИЗов",
             Channel.REPORT, separator=True,
         )
-        logger.report(
-            f"Всего уникальных КИЗов в предитоговых файлах "
-            f"после фильтрации: {total_in_files}"
-        )
+        total_in_files = removal_stats["total"]
         base_in_files = sum(
-            1 for k in kiz_to_brand_data if k in base_keys
+            self.kiz_validator.storage.get(kiz) is not None
+            for kiz, _ in KizUtils.iter_eligible(processing)
         )
-        buffer_in_files = sum(
-            1 for k in kiz_to_brand_data if k in pending_keys
+        for kiz in excluded_brands:
+            processing[kiz].exclusion_reason = "бренд"
+        del excluded_brands
+
+        if reports_complete:
+            for kiz in pending_sold.keys() - processing.keys():
+                processing[kiz] = KizProcessingData(exclusion_reason="нет в BestMark")
+        else:
+            logger.warning(
+                "Не все файлы BestMark прочитаны. Непроверенные КИЗы сохранены в очереди"
+            )
+
+        KizUtils.collect_processing_stats(
+            processing, stats,
+            reason_keys={
+                "статус": "pending_status",
+                "владелец": "pending_owner",
+                "бренд": "pending_brand",
+                "нет в BestMark": "pending_missing",
+            },
+            status_keys={"ВЫБЫЛ": "pending_withdrawn"},
+            conflict_message="КИЗ {kiz} найден в разных файлах BestMark, оставлен в очереди",
+            logger=logger,
         )
-        filter_summary = Stats(
-            {
-                "total": total_in_files,
-                "base": base_in_files,
-                "buffer": buffer_in_files,
-                "empty_brand": removal_stats["empty_brand"],
-                "unknown_brand": removal_stats["unknown_brand"],
-                "unique_recognized": removal_stats["unique_recognized"],
-                "saved": removal_stats["saved"],
-                "deleted": removal_stats["deleted"],
-            },
-            labels={
-                "total": ["Всего уникальных КИЗов в предитоговых файлах"],
-                "base": ["Из них есть в базе"],
-                "buffer": ["Из них есть в буфере"],
-                "empty_brand": ["С пустым брендом"],
-                "unknown_brand": ["С неизвестным брендом"],
-                "unique_recognized": ["Распознано уникальных брендов"],
-                "saved": ["сохранено", "requires_saving=True → сохранено"],
-                "deleted": ["удалено", "requires_saving=False → удалено"],
-            },
+        withdrawn_sellers = {
+            item.seller
+            for _, item in KizUtils.iter_eligible(processing, statuses={"ВЫБЫЛ"})
+        }
+        logger.report(f"Допущено к проверке бренда: {total_in_files}")
+        stats.update({"brand_total": total_in_files, "brand_base": base_in_files})
+        stats.set_many(
+            removal_stats, prefix="brand_",
+            keys=("empty_brand", "unknown_brand", "unique_recognized", "saved", "deleted"),
         )
         common_keys = (
-            "base", "buffer", "empty_brand", "unknown_brand", "unique_recognized",
+            "brand_base", "brand_empty_brand", "brand_unknown_brand", "brand_unique_recognized",
         )
-        for line in filter_summary.results(
-            *common_keys, ("saved", 1), ("deleted", 1), include_zero=True,
-        ):
-            logger.report(line)
-
         logger.lines(
-            filter_summary.results("total", *common_keys, "saved", "deleted"),
+            stats.results(*common_keys, ("brand_saved", 1), ("brand_deleted", 1), include_zero=True),
+            Channel.REPORT,
+        )
+        logger.lines(
+            stats.results("brand_total", *common_keys, "brand_saved", "brand_deleted"),
             Channel.INFO_LOG, indent=2,
             title="\nСводка по фильтрации КИЗов:",
         )
@@ -2387,7 +2116,7 @@ class FinalProcessingService:
                         key in result
                         for key in ("total", "resolved", "skipped")
                     ):
-                        logger.info(
+                        info_text = (
                             f"\nРазрешение неизвестных брендов: всего "
                             f"{result['total']}, разрешено "
                             f"{result['resolved']}, пропущено "
@@ -2398,10 +2127,11 @@ class FinalProcessingService:
                             "Callback неизвестных брендов вернул "
                             "некорректный результат"
                         )
-                        logger.info(
+                        info_text = (
                             "\nОбработка неизвестных брендов вернула "
                             "некорректный результат"
                         )
+                    logger.info(info_text)
 
         def format_counts(counts, *, owners=False):
             """Формирует строки счётчиков с отдельным выводом пустого владельца."""
@@ -2426,15 +2156,12 @@ class FinalProcessingService:
             if not groups:
                 continue
             lines = LogComposer.grouped(
-                groups, title=title,
+                groups,
                 order=(s.name for s in sellers if groups.get(s.name)),
                 group_format=lambda name: f"{name}:",
                 items_format=formatter, group_indent=2, skip_empty=False,
             )
-            if len(lines) > 1:
-                logger.lines(lines[1:], Channel.INFO_LOG, title="\n" + title)
-                for line in lines:
-                    logger.report(line)
+            logger.lines(lines, Channel.INFO_LOG, Channel.REPORT, title=title)
 
         # ============================================================
         # Фаза 4. Дубли.
@@ -2443,106 +2170,45 @@ class FinalProcessingService:
             "Проверка дублей КИЗов",
             Channel.STATUS, Channel.REPORT, separator=True,
         )
-        dup_stats = SalesDuplicatesResolver.resolve(
+        SalesDuplicatesResolver.resolve(
             ctx.sales_dir, sales_gen,
-            self._duplicate_keeper_resolver, logger,
+            self._duplicate_keeper_resolver, logger, stats=stats,
         )
-        lines = []
-        if dup_stats['intra_files']:
-            intra_line = (
-                f"  Внутрифайловых: {dup_stats['intra_files']} файлов"
-            )
-            if dup_stats['intra_deleted_rows']:
-                intra_line += (
-                    f", удалено {dup_stats['intra_deleted_rows']} строк"
-                )
-            lines.append(intra_line)
-        if dup_stats['inter_count']:
-            lines.append(
-                f"  Межфайловых: {dup_stats['inter_count']} КИЗов"
-            )
-        if dup_stats['resolved']:
-            lines.append(
-                f"  Разрешено в пользу файла: {dup_stats['resolved']}"
-            )
-        if dup_stats['removed_occurrences']:
-            lines.append(
-                f"  Удалено вхождений: "
-                f"{dup_stats['removed_occurrences']}"
-            )
-        logger.lines(lines, Channel.INFO_LOG, title="\nДубли КИЗов:")
 
         # ============================================================
         # Фаза 5. Сводка «Созданы файлы продаж».
         # ============================================================
-        lines: list = []
-        per_receiver_created = stats.bucket("per_receiver_created")
-        per_receiver_inn = stats.bucket("per_receiver_inn")
+        created = sales_gen.get_stats(by_receiver=True)
+        lines = []
         for seller in sellers:
-            to_name = seller.name
-            per_from = per_receiver_created.get(to_name)
-            if not per_from:
+            if not (senders := created.get(seller.name)):
                 continue
-            inn = per_receiver_inn.get(to_name, "")
-            lines.append(f" Для {to_name}:")
-            for from_name, count in per_from.items():
-                lines.append(
-                    f" {from_name} - {to_name} _ {inn}: {count} КИЗов"
-                )
+            lines.append(f" Для {seller.name}:")
+            lines.extend(
+                f"    {name} - {seller.name} _ {seller.inn}: {count} КИЗов"
+                for name, count in senders.items()
+            )
         logger.lines(
-            lines, Channel.INFO_LOG, title="\nСозданы файлы продаж:",
+            lines, Channel.INFO_LOG, title="\nДобавлено строк продаж в текущей сессии:",
         )
 
         # ============================================================
         # Фаза 5.1. XML-филлеры по готовым файлам продаж.
         # ============================================================
-        # Дубли уже разрешены в Фазе 4 — в ctx.sales_dir лежат
-        # финальные .xlsx. XML строится ровно из них.
         logger.fanout(
             "Формирование XML по файлам продаж",
             Channel.STATUS, Channel.REPORT, separator=True,
         )
 
         try:
-            xml_stats = SalesXmlGenerator.regenerate(
-                ctx.sales_dir, sellers, signers, logger,
+            SalesXmlGenerator.regenerate(
+                ctx.sales_dir, sellers, signers, logger, stats=stats,
             )
         except Exception as e:
             logger.critical(
                 f"Ошибка формирования XML: {e}",
                 can_influence=False,
             )
-            xml_stats = None
-
-        if xml_stats is not None:
-            if xml_stats["no_signer"]:
-                logger.warning(
-                    "XML-файлы не созданы: в справочнике сотрудников "
-                    "нет подписанта"
-                )
-            else:
-                lines = []
-                if xml_stats['files_total']:
-                    lines.append(
-                        f"  Файлов .xlsx: {xml_stats['files_total']}"
-                    )
-                if xml_stats['files_created']:
-                    lines.append(
-                        f"  Создано .xml: "
-                        f"{xml_stats['files_created']}"
-                    )
-                if xml_stats['files_skipped']:
-                    lines.append(
-                        f"  Пропущено: {xml_stats['files_skipped']}"
-                    )
-                if xml_stats['items_total']:
-                    lines.append(
-                        f"  Позиций всего: {xml_stats['items_total']}"
-                    )
-                logger.lines(
-                    lines, Channel.INFO_LOG,
-                    title="\nXML по файлам продаж:",
-                )
 
         # ============================================================
         # Фаза 6. Установка цен и финализация.
@@ -2554,6 +2220,11 @@ class FinalProcessingService:
         logger.debug(f"Фаза 6: старт, all_prices={len(all_prices)}")
 
         for seller in sellers:
+            work = working_files.get(seller.name)
+            if work is None:
+                stats.inc("sellers_skipped_no_file")
+                continue
+            file_path, has_rows = work
             price_map = all_prices.get(seller.name, {})
             prices_list = list(price_map.values())
 
@@ -2562,213 +2233,141 @@ class FinalProcessingService:
             )
             new_path = ctx.work_folder / new_name
 
-            logger.report(f"\nУстановка цен в файле продавца: {seller.name}")
-            logger.status(f"Установка цен: {new_path.name}")
-
-            decision = AveragePriceResolver.resolve(
-                saved_prices, seller.name, prices_list
-            )
-
-            if decision.need_dialog:
-                if self._price_requester is None:
-                    stats.inc("sellers_skipped_no_requester")
-                    logger.warning(
-                        f"Не могу запросить цену без UI-callback, "
-                        f"пропускаю продавца '{seller.name}'"
-                    )
+            if not has_rows:
+                if seller.name not in withdrawn_sellers:
                     continue
-                logger.status(f"Запрос цены для продавца: {seller.name}")
-                user_price = self._price_requester(seller.name)
-                if user_price is None:
-                    stats.inc("sellers_skipped_cancelled")
-                    logger.report(
-                        f" Пользователь отменил ввод для продавца "
-                        f"'{seller.name}' – пропускаем"
-                    )
-                    continue
-                average_price = user_price
-                old_price = saved_prices.get(seller.name)
-                if old_price != average_price:
-                    stats.bucket("average_changes")[seller.name] = (
-                        old_price, average_price,
-                    )
-                saved_prices[seller.name] = average_price
-                logger.report(f" Пользователь ввёл цену: {average_price}")
+                average_price = None
             else:
-                average_price = decision.price
-                old_price = saved_prices.get(seller.name)
-                if old_price != average_price:
-                    stats.bucket("average_changes")[seller.name] = (
-                        old_price, average_price,
-                    )
-                if prices_list:
-                    logger.report(
-                        f" Загружено {len(prices_list)} цен из отчёта, "
-                        f"средняя: {average_price}"
-                    )
-                elif saved_prices.get(seller.name):
-                    logger.report(
-                        f" Использую сохранённую цену: {average_price}"
-                    )
+                logger.fanout(
+                    f"Установка цен для файла {new_path.name}",
+                    Channel.STATUS, Channel.REPORT,
+                )
+                decision = AveragePriceResolver.resolve(
+                    saved_prices, seller.name, prices_list
+                )
+
+                if decision.need_dialog:
+                    if self._price_requester is None:
+                        stats.inc("sellers_skipped_no_requester")
+                        logger.warning(
+                            f"Не могу запросить цену без UI-callback, "
+                            f"пропускаю продавца '{seller.name}'"
+                        )
+                        continue
+                    logger.status(f"Запрос цены для продавца: {seller.name}")
+                    user_price = self._price_requester(seller.name)
+                    if user_price is None:
+                        stats.inc("sellers_skipped_cancelled")
+                        logger.report(
+                            f" Пользователь отменил ввод для продавца "
+                            f"'{seller.name}' – пропускаем"
+                        )
+                        continue
+                    average_price = user_price
+                    old_price = saved_prices.get(seller.name)
+                    if old_price != average_price:
+                        stats.bucket("average_changes")[seller.name] = (
+                            old_price, average_price,
+                        )
+                    saved_prices[seller.name] = average_price
+                    report_text = f" Пользователь ввёл цену: {average_price}"
                 else:
-                    logger.report(
-                        f" Использую случайную среднюю с другого "
-                        f"продавца: {average_price}"
-                    )
-
-            if new_path.is_file() and ExcelHelper.is_column_numeric(
-                new_path,
-                price_col=PriceFiller.PRICE_COL,
-                kiz_col=PriceFiller.KIZ_COL,
-                logger=logger,
-                header=PriceFiller.HEADER_KIZ,
-            ):
-                stats.inc("sellers_skipped_ready")
-                logger.report(
-                    f"ИТОГ {seller.name} уже создан и обработан "
-                    f"ранее – пропускаем."
-                )
-                saved_prices[seller.name] = average_price
-                continue
-
-            file_path = ctx.processing_dir / f"{seller.name}.xlsx"
-            if not file_path.is_file():
-                stats.inc("sellers_skipped_no_file")
-                stats.add("sellers_without_files", seller.name)
-                logger.report(
-                    f"Файл для продавца '{seller.name}' не найден – пропущен"
-                )
-                continue
-
-            result = FileHelper.copy_file_with_log(
-                file_path, new_path, logger,
-                description="итоговый файл", overwrite=True,
-            )
-            if result["status"] != "copied":
-                logger.warning(
-                    f"\n{new_path.name}: не удалось скопировать "
-                    f"({result['status']})"
-                )
-                continue
-            logger.report(f"Файл скопирован в корень: {new_path.name}")
+                    average_price = decision.price
+                    old_price = saved_prices.get(seller.name)
+                    if old_price != average_price:
+                        stats.bucket("average_changes")[seller.name] = (
+                            old_price, average_price,
+                        )
+                    if prices_list:
+                        report_text = (
+                            f" Загружено {len(prices_list)} цен из отчёта, "
+                            f"средняя: {average_price}"
+                        )
+                    elif saved_prices.get(seller.name):
+                        report_text = f" Использую сохранённую цену: {average_price}"
+                    else:
+                        report_text = f" Использую случайную среднюю с другого продавца: {average_price}"
+                logger.report(report_text)
 
             wb = WorkbookOpener.open(
-                new_path, logger=logger,
-                description="итоговый файл", read_only=False,
+                file_path, logger=logger,
+                description="рабочая копия BestMark", read_only=False,
             )
             if wb is None:
+                stats.inc("sellers_with_error")
                 continue
 
             try:
                 sheet = wb.active
-                if sheet.max_row < 2:
-                    logger.report(
-                        " Файл пуст (только заголовки) – пропущен"
+                if has_rows:
+                    logger.status(f"Подстановка цен по GTIN для {seller.name}")
+                    stage2_stats = PriceFiller.fill_by_gtin_clusters(
+                        sheet, price_map, logger=logger, stats=stats,
                     )
+                    data = vars(stage2_stats)
+                    stats.set_many(
+                        data,
+                        prefix="per_seller_",
+                        subkey=seller.name,
+                        keys=("filled_rows", "gtins_in_prices", "unique_gtins_filled"),
+                    )
+                    stats.inc_many(data, prefix="total_")
+
+                    logger.status(f"Генерация цен по средней для {seller.name}")
+                    stage3_count = PriceFiller.fill_by_average(
+                        sheet, average_price, logger=logger,
+                    )
+                    stats.bucket("per_seller_stage3")[
+                        seller.name
+                    ] = stage3_count
+                    stats.inc("total_stage3", stage3_count)
+
+                recovery = ctx.work_folder / FilenameUtils.format_with_extension(
+                    f"СбойРезолв_{seller.name}_{{date}}", ctx.date_str,
+                )
+                output = FbsFinalWriter.save(
+                    wb, file_path, new_path, recovery, logger,
+                    current_prices=current_prices.get(seller.name), stats=stats,
+                )
+                if output is None:
+                    stats.inc("sellers_with_error")
+                    logger.report(f"{seller.name}: запись отложена до обработки BestMark")
                     continue
-
-                logger.status(f"Подстановка цен по GTIN для {seller.name}")
-                stage2_stats = PriceFiller.fill_by_gtin_clusters(
-                    sheet, price_map, logger=logger,
-                )
-                if stage2_stats.total_gtins_in_prices:
-                    logger.report(
-                        f" GTIN в ценах: "
-                        f"{stage2_stats.total_gtins_in_prices}"
-                    )
-                if stage2_stats.skipped_already_priced:
-                    logger.report(
-                        f" Пропущено (цена уже стоит): "
-                        f"{stage2_stats.skipped_already_priced}"
-                    )
-                if stage2_stats.skipped_no_gtin:
-                    logger.report(
-                        f" Пропущено (нет GTIN): "
-                        f"{stage2_stats.skipped_no_gtin}"
-                    )
-                if stage2_stats.skipped_not_in_prices:
-                    logger.report(
-                        f" Пропущено (GTIN нет в ценах): "
-                        f"{stage2_stats.skipped_not_in_prices} строк, "
-                        f"{stage2_stats.unique_gtins_not_in_prices} "
-                        f"уникальных"
-                    )
-                if stage2_stats.filled_rows:
-                    logger.report(
-                        f" Установлено цен по GTIN: "
-                        f"{stage2_stats.filled_rows} строк, "
-                        f"{stage2_stats.unique_gtins_filled} уникальных "
-                        f"GTIN"
-                    )
-                stats.bucket("per_seller_filled_rows")[seller.name] = (
-                    stage2_stats.filled_rows
-                )
-                stats.bucket("per_seller_gtins_in_prices")[
-                    seller.name
-                ] = stage2_stats.total_gtins_in_prices
-                stats.bucket("per_seller_unique_gtins_filled")[
-                    seller.name
-                ] = stage2_stats.unique_gtins_filled
-                stats.inc(
-                    "total_gtins_in_prices",
-                    stage2_stats.total_gtins_in_prices,
-                )
-                stats.inc("total_filled_rows", stage2_stats.filled_rows)
-                stats.inc(
-                    "total_unique_gtins_filled",
-                    stage2_stats.unique_gtins_filled,
-                )
-                stats.inc(
-                    "total_skipped_already_priced",
-                    stage2_stats.skipped_already_priced,
-                )
-                stats.inc(
-                    "total_skipped_no_gtin",
-                    stage2_stats.skipped_no_gtin,
-                )
-                stats.inc(
-                    "total_skipped_not_in_prices",
-                    stage2_stats.skipped_not_in_prices,
-                )
-                stats.inc(
-                    "total_unique_gtins_not_in_prices",
-                    stage2_stats.unique_gtins_not_in_prices,
-                )
-
-                logger.status(f"Генерация цен по средней для {seller.name}")
-                stage3_count = PriceFiller.fill_by_average(
-                    sheet, average_price
-                )
-                stats.bucket("per_seller_stage3")[
-                    seller.name
-                ] = stage3_count
-                stats.inc("total_stage3", stage3_count)
-                logger.report(
-                    f" Сгенерировано цен по средней: {stage3_count}"
-                )
-
-                wb.save(new_path)
-                logger.report(
-                    f" Итоговый файл сохранён: {new_path.name}"
-                )
-                saved_prices[seller.name] = average_price
+                completed.add(seller.name)
+                logger.report(f" Итоговый файл сохранён: {output.name}")
+                if output != new_path:
+                    logger.info(f"Восстановлен файл продавца: {output.name}")
+                if has_rows:
+                    saved_prices[seller.name] = average_price
                 stats.inc("sellers_processed")
 
             except Exception as e:
                 stats.inc("sellers_with_error")
-                logger.critical(
-                    f"Ошибка обработки файла {new_path.name}: {e}",
-                    can_influence=False,
-                )
+                if new_path.is_file():
+                    critical_text = (
+                        f"Не удалось дополнить итоговый файл продавца {seller.name}. "
+                        f"Причина: {e}\nСуществующий ИТОГ сохранён без изменений."
+                    )
+                    if pending_sold:
+                        critical_text += " КИЗы продавца оставлены в очереди на запись."
+                else:
+                    critical_text = f"Ошибка обработки файла {new_path.name}: {e}"
+                logger.critical(critical_text, can_influence=False)
             finally:
                 try:
                     wb.close()
                 except Exception:
                     pass
 
+        if stats.get("merged_files"):
+            logger.summary("Дополнение итоговых файлов:", stats.results(
+                "merged_files", "merged_added", "merged_repeated", "merged_updated",
+                include_zero=True,
+            ), Channel.INFO_LOG)
+
         logger.lines(
             stats.results(
-                "sellers_processed", "sellers_skipped_ready",
+                "sellers_processed",
                 "sellers_skipped_no_file", "sellers_skipped_no_requester",
                 "sellers_skipped_cancelled", "sellers_with_error",
                 "sellers_without_files",
@@ -2777,190 +2376,115 @@ class FinalProcessingService:
             title="\nОбработка продавцов:",
         )
 
-        if stats.get("average_changes"):
-            logger.lines(
-                [
-                    f"{seller_name}: "
-                    f"{old if old is not None else '—'} → {new}"
-                    for seller_name, (old, new) in stats[
-                    "average_changes"
-                ].items()
-                ],
-                Channel.INFO_LOG, indent=2,
-                title="\nИзменения средних цен:",
-            )
-
-        per_seller_lines = []
-        for seller in sellers:
-            filled = stats.bucket(
-                "per_seller_filled_rows",
-            ).get(seller.name, 0)
-            total_g = stats.bucket(
-                "per_seller_gtins_in_prices",
-            ).get(seller.name, 0)
-            if filled == 0 and total_g == 0:
-                continue
-            unique_filled = stats.bucket(
-                "per_seller_unique_gtins_filled",
-            ).get(seller.name, 0)
-            per_seller_lines.append(
-                f"  {seller.name}: {total_g} GTIN в ценах, "
-                f"{filled} строк / {unique_filled} GTIN установлено"
-            )
-
-        has_any = bool(per_seller_lines) or any(
-            stats.get(key, 0) > 0 for key in (
-                "total_gtins_in_prices",
-                "total_skipped_already_priced",
-                "total_skipped_no_gtin",
-                "total_skipped_not_in_prices",
-                "total_filled_rows",
-            )
-        )
-
-        if has_any:
-            logger.lines(
-                [
-                    "По продавцам:" if per_seller_lines else None,
-                    *per_seller_lines,
-                    *stats.results(
-                        "total_gtins_in_prices", "total_skipped_already_priced",
-                        "total_skipped_no_gtin",
-                    ),
-                    (
-                        f"Пропущено (GTIN нет в ценах): "
-                        f"{stats['total_skipped_not_in_prices']} строк, "
-                        f"{stats['total_unique_gtins_not_in_prices']} "
-                        f"уникальных"
-                        if stats.get(
-                            "total_skipped_not_in_prices", 0,
-                        ) > 0 else None
-                    ),
-                    (
-                        f"Установлено цен по GTIN: "
-                        f"{stats['total_filled_rows']} строк, "
-                        f"{stats['total_unique_gtins_filled']} "
-                        f"уникальных GTIN"
-                        if stats.get("total_filled_rows", 0) > 0
-                        else None
-                    ),
-                ],
-                Channel.INFO_LOG, indent=2,
-                title="\nGTIN-заполнение:",
-            )
-
-        total_stage1 = stats.get("total_stage1", 0)
-        total_stage3 = stats.get("total_stage3", 0)
-        total_stage2_effective = stats.get("total_filled_rows", 0)
-        total_all = total_stage1 + total_stage2_effective + total_stage3
-        pct1 = (
-            round(total_stage1 * 100 / total_all) if total_all > 0 else 0
-        )
-        pct2 = (
-            round(total_stage2_effective * 100 / total_all)
-            if total_all > 0 else 0
-        )
-        pct3 = (
-            round(total_stage3 * 100 / total_all) if total_all > 0 else 0
-        )
-        per_seller_lines = []
-        for seller in sellers:
-            s1 = stats.bucket("per_seller_stage1").get(
-                seller.name, 0,
-            )
-            s2 = stats.bucket("per_seller_filled_rows").get(
-                seller.name, 0,
-            )
-            s3 = stats.bucket("per_seller_stage3").get(
-                seller.name, 0,
-            )
-
-            total_s = s1 + s2 + s3
-            if total_s == 0:
-                continue
-            per_seller_lines.append(
-                f"  {seller.name}: {total_s} "
-                f"(отчёт {s1} / GTIN {s2} / средняя {s3})"
-            )
         logger.lines(
-            [
-                f"Из отчёта: {total_stage1} ({pct1}%)",
-                f"По кластерам GTIN: {total_stage2_effective} ({pct2}%)",
-                f"По средней: {total_stage3} ({pct3}%)",
-                f"Всего: {total_all}",
-                "" if per_seller_lines else None,
-                "По продавцам:" if per_seller_lines else None,
-                *per_seller_lines,
-            ],
+            LogComposer.pairs(
+                stats.get("average_changes", {}),
+                value_format=lambda pair: (
+                    f"{pair[0] if pair[0] is not None else '—'} → {pair[1]}"
+                ),
+            ),
             Channel.INFO_LOG, indent=2,
-            title="\nУстановлено цен:",
+            title="\nИзменения средних цен:",
+        )
+
+        filled_rows = stats.bucket("per_seller_filled_rows")
+        gtins = stats.bucket("per_seller_gtins_in_prices")
+        unique = stats.bucket("per_seller_unique_gtins_filled")
+        stage1 = stats.bucket("per_seller_stage1")
+        stage3 = stats.bucket("per_seller_stage3")
+        gtin_lines, price_lines = [], []
+        for seller in sellers:
+            name = seller.name
+            filled = filled_rows.get(name, 0)
+            total = gtins.get(name, 0)
+            if filled or total:
+                gtin_lines.append(
+                    f"  {name}: {total} GTIN в ценах, "
+                    f"{filled} строк / {unique.get(name, 0)} GTIN установлено"
+                )
+            first, last = stage1.get(name, 0), stage3.get(name, 0)
+            calculated = first + filled + last
+            if calculated:
+                price_lines.append(
+                    f"  {name}: {calculated} (отчёт {first} / GTIN {filled} / средняя {last})"
+                )
+
+        logger.lines(
+            LogComposer.blocks(
+                ["По продавцам:"] + gtin_lines if gtin_lines else None,
+                stats.results(
+                    templates=PriceFiller.gtin_templates(accumulated=True),
+                    key_prefix="total_",
+                ),
+            ),
+            Channel.INFO_LOG, indent=2, title="\nGTIN-заполнение:",
+        )
+
+        stages: dict[str, int] = {
+            "Из отчёта": stats.get("total_stage1", 0),
+            "По кластерам GTIN": stats.get("total_filled_rows", 0),
+            "По средней": stats.get("total_stage3", 0),
+        }
+        total_all = sum(stages.values())
+        stats["calculated_prices"] = total_all
+        stage_lines = LogComposer.pairs(
+            stages,
+            value_format=lambda n: (
+                f"{n} ({round(n * 100 / total_all) if total_all else 0}%)"
+            ),
+        )
+        stage_lines.extend(stats.results("calculated_prices", include_zero=True))
+
+        logger.lines(
+            LogComposer.blocks(
+                stage_lines,
+                ["По продавцам:"] + price_lines if price_lines else None,
+            ),
+            Channel.INFO_LOG, indent=2, title="\nРассчитано цен:",
+        )
+        stats.setdefault("saved_total_rows", 0)
+        logger.lines(
+            stats.results(
+                "saved_new_prices", "saved_updated_prices", "preserved_prices",
+                "saved_total_rows", include_zero=("saved_total_rows",),
+            ),
+            Channel.INFO_LOG, indent=2, title="\nПодтверждённая запись цен:",
         )
 
         # ============================================================
         # Фаза 6.1. Отложенная запись в базу КИЗов.
         # ============================================================
-        before_db = self.kiz_validator.storage.count()
-
         if pending_sold:
-            to_write = {
-                k: sold for k, sold in pending_sold.items()
-                if k not in to_delete
+            approved_for_db = {
+                kiz for kiz, _ in KizUtils.iter_eligible(processing, sellers=completed)
             }
-            if to_write:
+            if approved_for_db:
                 logger.status("Запись отложенных продаж в базу КИЗов")
-                with self.kiz_validator.batch():
-                    for k, sold in to_write.items():
-                        self.kiz_validator.apply_sale(k, sold)
-                        stats.inc("written")
-        FbsBufferKiz(ctx.processing_dir).clear()
-
-        to_delete_base = {k for k in to_delete if k in base_keys}
-        if to_delete_base:
-            logger.status("Удаление записей из базы КИЗов")
-            with self.kiz_validator.batch():
-                stats.inc(
-                    "deleted",
-                    self.kiz_validator.remove_kizs(to_delete_base),
-                )
-            if stats["deleted"] != len(to_delete_base):
-                logger.warning(
-                    f"remove_kizs: запрошено удалить "
-                    f"{len(to_delete_base)}, "
-                    f"реально удалено {stats['deleted']} – "
-                    f"расхождение"
-                )
-
-        written = stats.get("written", 0)
-        deleted = stats.get("deleted", 0)
-        if written or deleted:
-            after_db = self.kiz_validator.storage.count()
-            delta = after_db - before_db
-            delta_str = f"{'+' if delta >= 0 else ''}{delta}"
+            written = self.kiz_validator.merge_sales(pending_sold, approved_for_db)
+            if written != len(approved_for_db):
+                raise RuntimeError("Не все продажи подтверждены хранилищем. Буфер сохранён.")
+            excluded = {
+                kiz for kiz, item in processing.items()
+                if item.exclusion_reason is not None and not item.conflict
+            }
+            remaining = buffer.retain(pending_sold, excluded, approved_for_db)
+            stats.inc_many({
+                "pending_approved": len(approved_for_db),
+                "pending_written": written,
+                "pending_remaining": remaining,
+            })
             logger.lines(
-                [
-                    f"Записано: {written}" if written else None,
-                    f"Удалено: {deleted}" if deleted else None,
-                    (
-                        f"База КИЗов: {before_db} → {after_db} "
-                        f"({delta_str})"
-                    ),
-                ],
+                stats.results(
+                    "pending_loaded", "pending_status", "pending_owner",
+                    "pending_brand", "pending_withdrawn", "pending_missing",
+                    "pending_approved", "pending_written", "pending_remaining",
+                    include_zero=True,
+                ),
                 Channel.INFO_LOG, indent=2,
-                title="\nЗапись в базу КИЗов:",
+                title="Корректировка очереди записи КИЗов:",
             )
-
-        logger.fanout(
-            "Финализация завершена",
-            Channel.REPORT, separator=True,
-        )
-        logger.status(
-            "Внесение цен и финализация завершены. "
-            "Работа с отчётами завершена"
-        )
-        logger.debug(
-            f"Фаза 6: завершена, "
-            f"sellers_processed={stats.get('sellers_processed', 0)}"
-        )
+            if remaining:
+                logger.warning(f"В очереди на повторную обработку BestMark осталось КИЗов: {remaining}")
 
         # ============================================================
         # Фаза 7. Финал.

@@ -6,10 +6,6 @@
 """
 
 from pathlib import Path
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from services.subservices.logging import LoggerV2
 
 
 class TextFileWriter:
@@ -22,7 +18,7 @@ class TextFileWriter:
 
     @staticmethod
     def write(path, header=None, items=None,
-              separator="=" * 60, logger=None) -> bool:
+              separator="=" * 60, logger=None, *, exclusive=False) -> bool:
         """Пишет .txt-файл с опциональным заголовком.
 
         Вход:
@@ -31,6 +27,7 @@ class TextFileWriter:
             items — список строк. None или пустой → return False
                     (файл не создаётся).
             separator — разделитель между header и items.
+            exclusive — не перезаписывать существующий файл.
             logger — LoggerV2 или None.
 
         Выход:
@@ -49,7 +46,7 @@ class TextFileWriter:
 
         path_obj = Path(path)
         try:
-            with open(path_obj, "w", encoding="utf-8") as f:
+            with open(path_obj, "x" if exclusive else "w", encoding="utf-8") as f:
                 if header is not None:
                     f.write(header + "\n")
                     f.write(separator + "\n")

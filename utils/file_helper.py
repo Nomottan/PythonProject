@@ -13,6 +13,7 @@
 """
 
 import shutil
+from itertools import zip_longest
 from pathlib import Path
 
 
@@ -27,6 +28,105 @@ class FileHelper:
             find_files_by_pattern(folder, pattern)
             find_sales_files(folder)
     """
+
+    @staticmethod
+    def verify_copy(source: Path, target: Path) -> None:
+        """Сравнивает все блоки файлов без кеширования результата."""
+        with source.open("rb") as original, target.open("rb") as copied:
+            left = iter(lambda: original.read(1024 * 1024), b"")
+            right = iter(lambda: copied.read(1024 * 1024), b"")
+            if any(a != b for a, b in zip_longest(left, right)):
+                raise OSError(
+                    f"Обнаружено несовпадение содержимого оригинала и архивной копии. "
+                    f"Файл: {source}. Исходные файлы сохранены. Подготовка остановлена."
+                )
+
+    @staticmethod
+    def archive_entries(source):
+        """Перечисляет дерево сверху вниз без перехода по ссылкам."""
+        stack = [source]
+        while stack:
+            path = stack.pop()
+            if path.is_symlink() or path.is_junction():
+                raise OSError(f"Обнаружена файловая ссылка: {path}")
+            if path.is_dir():
+                stack.extend(path.iterdir())
+            elif not path.is_file():
+                raise OSError(f"Неизвестный тип объекта: {path}")
+            yield path
+
+    @classmethod
+    def archive(cls, root, destination, *, copy=(), move=(), logger=None):
+        """Копирует весь набор, проверяет копии и удаляет только учтённые оригиналы.
+
+        Возвращает число файлов для каждого исходного объекта.
+        """
+        copy, move = tuple(copy), tuple(move)
+        sources = copy + move
+        resolved = [path.resolve() for path in (*sources, destination)]
+        for index, path in enumerate(resolved):
+            if path == root.resolve() or not path.is_relative_to(root.resolve()):
+                raise ValueError(f"Путь за пределами рабочей папки: {path}")
+            if any(path.is_relative_to(other) or other.is_relative_to(path)
+                   for other in resolved[:index]):
+                raise ValueError(f"Пересечение путей архива: {path}")
+
+        destination.mkdir(exist_ok=False)
+        files, remove = [], []
+        counts = dict.fromkeys(sources, 0)
+        if logger:
+            logger.debug(f"archive: copy={len(copy)}, move={len(move)}, destination={destination}")
+            logger.report(f"Создана директория архива: {destination.name}")
+            logger.status("Копирование файлов предыдущего прохода...")
+
+        for source in sources:
+            for path in cls.archive_entries(source):
+                target = destination / path.relative_to(root)
+                directory = path.is_dir()
+                try:
+                    if directory:
+                        target.mkdir(parents=True)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(path, target)
+                        files.append((path, target))
+                        counts[source] += 1
+                        if logger:
+                            logger.report(f"{path.relative_to(root)} → {target.relative_to(root)}")
+                    if source in move:
+                        remove.append((path, directory))
+                except OSError as error:
+                    raise OSError(
+                        f"Не удалось скопировать файл в архив. Файл: {path}. "
+                        f"Назначение: {target}. Ошибка: {error}. "
+                        "Исходные файлы сохранены. Подготовка остановлена."
+                    ) from error
+
+        if logger:
+            logger.status("Проверка целостности архива...")
+        for path, target in files:
+            cls.verify_copy(path, target)
+
+        if logger:
+            logger.report("Проверка целостности архива завершена успешно.")
+            logger.status("Удаление перенесённых оригиналов...")
+        for path, directory in reversed(remove):
+            try:
+                if directory:
+                    path.rmdir()
+                else:
+                    path.unlink()
+                if logger:
+                    logger.report(f"Удаление оригинала: {path.relative_to(root)}")
+            except OSError as error:
+                raise OSError(
+                    f"Не удалось удалить оригинал после архивирования. Файл: {path}. "
+                    f"Ошибка: {error}. Проверенная копия сохранена в {destination}. "
+                    "Подготовка остановлена."
+                ) from error
+        if logger:
+            logger.report("Архивирование завершено успешно.")
+        return counts
 
     @staticmethod
     def copy_file_with_log(src, dst, logger, description="файл",
@@ -79,6 +179,16 @@ class FileHelper:
                     can_influence=False,
                 )
             return {"status": "error", "path": dst_path, "error": str(e)}
+
+    @staticmethod
+    def available_path(path: Path) -> Path:
+        """Подбирает свободное имя в той же папке с числовым суффиксом при совпадении."""
+        candidate = path
+        index = 0
+        while candidate.exists() or candidate.is_symlink():
+            index += 1
+            candidate = path.with_name(f"{path.stem}_{index}{path.suffix}")
+        return candidate
 
     @staticmethod
     def ensure_file_exists(logger, file_path, description="файл"):
@@ -159,6 +269,16 @@ class FilenameUtils:
           возвращает готовое имя файла. Все методы — static:
           класс не хранит состояние.
     """
+
+    @staticmethod
+    def next_numbered_dir(parent: Path, prefix: str, start: int = 0) -> Path:
+        """Подбирает следующий номер после максимального занятого."""
+        numbers = (
+            int(suffix) for path in parent.iterdir()
+            if path.name.startswith(prefix)
+            and (suffix := path.name[len(prefix):]).isdecimal()
+        )
+        return parent / f"{prefix}{max(numbers, default=start - 1) + 1}"
 
     @staticmethod
     def format(template: str, date_str: str,

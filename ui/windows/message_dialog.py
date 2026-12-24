@@ -1,7 +1,9 @@
+"""Диалоги выбора, уведомлений и доставка критических сообщений в UI."""
+
 from PySide6.QtWidgets import (
     QHBoxLayout, QDialogButtonBox, QApplication, QDialog,
 )
-from PySide6.QtCore import Qt, QEvent
+from PySide6.QtCore import Qt, QEvent, QObject, QThread, Signal, Slot
 
 from ui.base.base_message_dialog import BaseMessageDialog
 from ui.factories.factories import ButtonFactory
@@ -209,3 +211,53 @@ class NotificationDialog(BaseMessageDialog):
         )
         dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.show()
+
+
+class CriticalDialogDispatcher(QObject):
+    """Показывает критические сообщения в потоке главного окна приложения."""
+
+    _notify = Signal(str)
+    _ask = Signal(str, object)
+
+    def __init__(self, window):
+        """Настраивает очередь уведомлений и синхронные вопросы рабочих потоков."""
+        super().__init__(window)
+        self._window = window
+        self._notify.connect(self._show_notification, Qt.QueuedConnection)
+        self._ask.connect(self._show_question, Qt.BlockingQueuedConnection)
+
+    def show(self, text: str, can_influence: bool = False) -> bool | None:
+        """Блокирует только отправителя вопроса, в UI-потоке вызывает слот напрямую."""
+        if QApplication.closingDown():
+            return False if can_influence else None
+        if not can_influence:
+            self._notify.emit(text)
+            return None
+        result = [False]
+        if QThread.currentThread() == self.thread():
+            self._show_question(text, result)
+        else:
+            self._ask.emit(text, result)
+        return result[0]
+
+    def _parent_window(self):
+        """Выбирает родителя в UI-потоке с учётом активного сервисного окна."""
+        return getattr(self._window, "active_child", None) or self._window
+
+    @Slot(str)
+    def _show_notification(self, text):
+        """Показывает уведомление без запроса решения."""
+        parent = self._parent_window()
+        NotificationDialog.notify(
+            parent=parent, text=text, bg_color=getattr(parent, "bg_color", None),
+            title_text="Критическая ошибка",
+        )
+
+    @Slot(str, object)
+    def _show_question(self, text, result):
+        """Записывает ответ строго для текущего запроса. Закрытие означает отказ."""
+        parent = self._parent_window()
+        result[0] = MessageDialog.question(
+            parent=parent, text=text, bg_color=getattr(parent, "bg_color", None),
+            title_text="Критическая ошибка",
+        ) == QDialog.Accepted

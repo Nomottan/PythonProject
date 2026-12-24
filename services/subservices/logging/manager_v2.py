@@ -27,7 +27,7 @@ class LogManagerV2:
     """
 
     def __init__(self, debug_enabled: bool, paths,
-                 active_child_getter=None):
+                 active_child_getter=None, critical_dialog=None):
         """Конструктор.
 
         Вход:
@@ -35,11 +35,13 @@ class LogManagerV2:
                             и debug() начинает писать.
             paths — PathManager.
             active_child_getter — опциональный callable, возвращающий
-                                  active_child. Пока не используется.
+                                  active_child.
+            critical_dialog — показ уведомления или вопроса в UI-потоке.
         """
         self._debug_enabled = debug_enabled
         self._paths = paths
         self._active_child_getter = active_child_getter
+        self._critical_dialog = critical_dialog
 
         # Чистим debug.txt при включённом debug.
         if debug_enabled and paths is not None:
@@ -109,7 +111,7 @@ class LogManagerV2:
             ),
             CriticalHandler(
                 source, work_folder, self._paths,
-                self._active_child_getter,
+                critical_dialog=self._critical_dialog,
             ),
         ]
         return LoggerV2(source, handlers, self._debug_enabled)

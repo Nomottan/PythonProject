@@ -19,9 +19,12 @@ from datetime import datetime
 from pathlib import Path
 from utils.parsers import FileNameParser
 from utils.matchers import Matcher
-from utils.excel_helper import WorkbookOpener
-from utils.sales_file_generator import SalesFileKizReader
+from utils.excel_helper import (
+    WorkbookOpener,
+    SalesFileKizReader,
+)
 from utils.text_utils import TextUtils
+from utils.log_tools.log_composer import LogComposer
 
 @dataclass
 class SalesXmlItem:
@@ -310,7 +313,10 @@ class SalesXmlGenerator:
         return '<?xml version="1.0" encoding="windows-1251"?>\n' + xml_str
 
     @staticmethod
-    def regenerate(sales_dir, sellers, signers, logger=None) -> dict:
+    def regenerate(
+        sales_dir, sellers, signers, logger=None, *,
+        stats=None, counters: dict | None = None,
+    ) -> dict:
         """Формирует XML-файлы рядом с готовыми файлами продаж.
 
         Вход:
@@ -320,6 +326,8 @@ class SalesXmlGenerator:
             signers — список Signer. Берётся первый; пусто → XML
                       не создаются.
             logger — LoggerV2 или None.
+            stats — общая статистика для публикации сводки в info.
+            counters — соответствие показателей накопительным счётчикам.
 
         Выход:
             dict со статистикой:
@@ -335,7 +343,7 @@ class SalesXmlGenerator:
             ровно из них. Имя .xml повторяет имя .xlsx (with_suffix),
             поэтому маски файлов не множатся.
         """
-        stats = {
+        result = {
             "files_total": 0,
             "files_created": 0,
             "files_skipped": 0,
@@ -345,13 +353,13 @@ class SalesXmlGenerator:
 
         signer = signers[0] if signers else None
         if signer is None:
-            stats["no_signer"] = True
+            result["no_signer"] = True
             if logger is not None:
                 logger.warning(
                     "Нет подписанта в справочнике сотрудников — "
                     "XML-файлы не созданы"
                 )
-            return stats
+            return result
 
         base = Path(sales_dir)
         if not base.is_dir():
@@ -359,10 +367,10 @@ class SalesXmlGenerator:
                 logger.warning(
                     f"Папка продаж не найдена: {base} — XML не созданы"
                 )
-            return stats
+            return result
 
         for file_path in sorted(base.glob("*.xlsx")):
-            stats["files_total"] += 1
+            result["files_total"] += 1
 
             try:
                 parsed_from, parsed_to, _inn = (
@@ -378,7 +386,7 @@ class SalesXmlGenerator:
                 )
 
                 if seller is None or buyer is None or seller is buyer:
-                    stats["files_skipped"] += 1
+                    result["files_skipped"] += 1
                     if logger is not None:
                         logger.warning(
                             f"{file_path.name}: не удалось определить "
@@ -393,9 +401,9 @@ class SalesXmlGenerator:
                 items = [item for item in items if item.kizs]
 
                 if not items:
-                    stats["files_skipped"] += 1
+                    result["files_skipped"] += 1
                     if logger is not None:
-                        logger.debug(
+                        logger.report(
                             f"{file_path.name}: нет строк с КИЗ — "
                             f"XML не создан"
                         )
@@ -407,21 +415,31 @@ class SalesXmlGenerator:
                 xml_path = file_path.with_suffix(".xml")
                 SalesXmlGenerator.save(xml_string, xml_path)
 
-                stats["files_created"] += 1
-                stats["items_total"] += len(items)
+                result["files_created"] += 1
+                result["items_total"] += len(items)
                 if logger is not None:
-                    logger.debug(
+                    logger.report(
                         f"{file_path.name} → {xml_path.name}: "
                         f"позиций {len(items)}"
                     )
             except Exception as e:
-                stats["files_skipped"] += 1
+                result["files_skipped"] += 1
                 if logger is not None:
                     logger.warning(
                         f"{file_path.name}: XML не создан ({e})"
                     )
                 continue
-        return stats
+        LogComposer.stats_summary(
+            logger, stats, "SalesXmlGenerator", result,
+            {
+                "files_total": ["Файлов .xlsx"],
+                "files_created": ["Создано .xml"],
+                "files_skipped": ["Пропущено"],
+                "items_total": ["Позиций всего"],
+            },
+            counters=counters, title="\nXML по файлам продаж:",
+        )
+        return result
 
     # ---------- Служебное ---------
 

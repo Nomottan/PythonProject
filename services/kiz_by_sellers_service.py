@@ -18,18 +18,21 @@ from pathlib import Path
 from utils.matchers import Matcher
 from utils.context import TaskContext
 from utils.file_helper import FileHelper
-from utils.excel_helper import WorkbookOpener
+from utils.excel_helper import (
+    WorkbookOpener,
+    SalesFileGenerator,
+    PreFinalRow,
+    BestMarkReport,
+)
 from utils.text_utils import TextUtils
 from utils.kiz_utils import KizUtils
-from utils.parsers import PreFinalRow
 from utils.file_helper import FilenameUtils
-from utils.sales_file_generator import SalesFileGenerator
 
 class KizBySellersService:
     """Тонкий оркестратор распределения BestMark-файла по продавцам.
 
     Роль:
-        Читает строки BestMark-файла через PreFinalRow.from_row,
+        Читает строки BestMark-файла через PreFinalRow.from_mapping,
         для каждой строки определяет владельца через
         TextUtils.find_seller_by_company, пишет файл продаж через
         SalesFileGenerator, копирует исходник в Отчёты/, ведёт
@@ -185,15 +188,21 @@ class KizBySellersService:
 
             logger.status("Запись файлов продаж")
 
-            for row_idx, row in enumerate(
-                sheet.iter_rows(min_row=2, values_only=True),
-                start=2,
-            ):
+            report = BestMarkReport(sheet)
+            fields = ("kiz", "product_name", "brand", "owner_company")
+            try:
+                report.resolve_columns(fields)
+            except KeyError as error:
+                logger.critical(
+                    f"Ошибка при чтении заголовков: {error}", can_influence=False,
+                )
+                return {"status": "error", "error": "invalid_headers"}
+            for row_idx, row in report.iter_rows(fields, with_index=True):
                 rows_read += 1
                 if row_idx % 100 == 0:
                     logger.report(f" Обработано строк: {row_idx}")
 
-                prefinal = PreFinalRow.from_row(row)
+                prefinal = PreFinalRow.from_mapping(row)
                 if prefinal is None:
                     processing_logger.report(
                         f"(нет КИЗа) | строка {row_idx} | "

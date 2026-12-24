@@ -34,8 +34,9 @@ from ui.windows.unknown_resolver_dialog import (
     UnknownResolverDialog, ObjectPickerDialog,
 )
 from ui.windows.dict_models_windows import BrandEditDialog
-from ui.windows.message_dialog import NotificationDialog
+from ui.windows.message_dialog import MessageDialog, NotificationDialog
 from models.models import Brand
+from models.services_workspace import FbsWorkspaceState
 from utils.text_utils import TextUtils
 from utils.unknown_resolver import ResolverRouter
 from services.sells_fbs_service import (
@@ -229,11 +230,141 @@ class SellsFBSWindow(BaseServiceWindow):
             on_success=self._on_files_selected,
         )
 
+    def _request_repeat_action(self):
+        """Выбирает способ сохранения предыдущих результатов."""
+        choice = MessageDialog.choice(
+            self,
+            "Обнаружены итоговые файлы в целевой папке.\nВыберите действие.\n\n"
+            "1. Дополнить — если предыдущие КИЗы ещё не выведены из оборота и не проданы.\n\n"
+            "2. Заменить — если предыдущие КИЗы уже проданы и списаны.\n\n"
+            "3. Отменить — если повторная обработка не требуется.",
+            [("Дополнить", 1), ("Заменить", 2), ("Отменить", 0)],
+            bg_color=self.bg_color, title_text="Новая сессия",
+        )
+        return {1: "append", 2: "replace"}.get(choice)
+
+    @staticmethod
+    def _describe_workspace(workspace: FbsWorkspaceState) -> str:
+        """Формирует сведения о подготовленных и обработанных файлах."""
+        lines = [
+            f"Подготовлено файлов TXT: {len(workspace.prepared)}",
+            f"Обнаружено файлов BestMark: {len(workspace.processed)}",
+            f"КИЗов в очереди на запись: {workspace.pending}",
+        ]
+        if workspace.finals:
+            lines.append(f"Итоговых файлов: {len(workspace.finals)}")
+
+        missing = workspace.prepared - workspace.processed
+        if missing:
+            lines.extend([
+                "",
+                "Для следующих продавцов отсутствуют результаты BestMark:",
+                *(f"    {name}" for name in sorted(missing, key=str.casefold)),
+            ])
+        return "\n".join(lines)
+
+    def _request_resume_action(self, workspace: FbsWorkspaceState) -> str | None:
+        """Запрашивает действие при незавершённой обработке."""
+        lines = [self._describe_workspace(workspace)]
+        if not workspace.processed:
+            lines.extend([
+                "",
+                "Результаты BestMark ещё не обнаружены.",
+                "Перед запуском обработки необходимо подготовить соответствующие Excel-файлы.",
+            ])
+        if not workspace.pending:
+            lines.extend([
+                "",
+                "ВНИМАНИЕ!",
+                "Очередь КИЗов на запись отсутствует.",
+                "При продолжении обработки КИЗы не будут записаны в базу данных.",
+            ])
+        lines.extend([
+            "",
+            "Продолжить — вернуться к текущей обработке.",
+            "",
+            "Новая сессия — архивировать текущие данные и начать подготовку новых отчётов.",
+            "",
+            "Отменить — оставить рабочую папку без изменений.",
+        ])
+        choice = MessageDialog.choice(
+            self, "\n".join(lines),
+            [("Продолжить", 1), ("Новая сессия", 2), ("Отменить", 0)],
+            bg_color=self.bg_color, title_text="Обнаружена незавершённая обработка",
+        )
+        return {1: "continue", 2: "new"}.get(choice)
+
+    def _request_incomplete_action(self, workspace: FbsWorkspaceState) -> str | None:
+        """Запрашивает действие при наличии очереди без рабочих файлов."""
+        choice = MessageDialog.choice(
+            self,
+            f"Обнаружена очередь КИЗов на запись: {workspace.pending}.\n\n"
+            "Подготовленные TXT и результаты BestMark отсутствуют.\n\n"
+            "Продолжение обработки невозможно.\n\n"
+            "При создании новой сессии существующая очередь будет сохранена в архиве.",
+            [("Новая сессия", 1), ("Отменить", 0)],
+            bg_color=self.bg_color, title_text="Обнаружена неполная обработка",
+        )
+        return "new" if choice == 1 else None
+
+    def _resolve_prepare_action(self, workspace: FbsWorkspaceState) -> str | None:
+        """Определяет сценарий подготовки по состоянию файлов."""
+        has_files = bool(workspace.prepared or workspace.processed)
+        if workspace.pending and not has_files:
+            action = self._request_incomplete_action(workspace)
+        elif workspace.pending or (workspace.prepared and not workspace.finals):
+            action = self._request_resume_action(workspace)
+        elif workspace.finals:
+            return self._request_repeat_action()
+        else:
+            return "new"
+
+        if action != "new":
+            return action
+        if workspace.finals:
+            return self._request_repeat_action()
+        return "replace"
+
+    def _request_verification_source(self):
+        """Уточняет источник при наличии обоих наборов."""
+        choice = MessageDialog.choice(
+            self,
+            "В рабочей папке обнаружены файлы BestMark и итоговые файлы.\n\n"
+            "BestMark — проверить файлы текущей обработки.\n\n"
+            "ИТОГи — проверить сформированные результаты.\n\n"
+            "Выберите источник проверки.",
+            [("BestMark", 1), ("ИТОГи", 2), ("Отменить", 0)],
+            bg_color=self.bg_color, title_text="Проверка данных",
+        )
+        return {1: "processing", 2: "final"}.get(choice)
+
     @log_button_action("btn_prepare", "Ошибка в on_prepare: {e}")
     def on_prepare(self) -> None:
         """Шаг 1: подготовка + разбор отчётов одним сервисом."""
         if not self._precheck_target_dir():
             return
+        workspace = PreparationService.inspect_workspace(
+            self.target_dir, self._current_sellers(),
+        )
+        action = self._resolve_prepare_action(workspace)
+        match action:
+            case None:
+                if self.logger:
+                    self.logger.report("Подготовка отменена пользователем.")
+                return
+            case "continue":
+                self.btn_processing.setEnabled(True)
+                self._on_prepare_finished()
+                self.set_status("Предыдущая обработка доступна для продолжения")
+                if self.logger:
+                    self.logger.info("Выбрано продолжение предыдущей обработки.")
+                    self.logger.report(self._describe_workspace(workspace))
+                    if not workspace.pending:
+                        self.logger.warning(
+                            "Пользователь подтвердил продолжение без очереди КИЗов на запись в БД."
+                        )
+                return
+
         if not self.list_files.get_files():
             self.set_info("Как насчёт добавить хоть один файл?")
             return
@@ -249,7 +380,11 @@ class SellsFBSWindow(BaseServiceWindow):
         self._run_async_step(
             service=service,
             target_method=service.prepare,
-            kwargs={"files": self.list_files.get_files()},
+            kwargs={
+                "files": self.list_files.get_files(),
+                "action": action,
+                "workspace": workspace,
+            },
             start_message="Идёт подготовка...",
             finish_message="Подготовка завершена.",
             step_name="on_prepare",
@@ -304,6 +439,16 @@ class SellsFBSWindow(BaseServiceWindow):
         if not self._precheck_target_dir():
             return
 
+        match DataVerificationService.available_sources(self.target_dir, self._current_sellers()):
+            case True, True:
+                source = self._request_verification_source()
+                if source is None:
+                    return
+            case False, True:
+                source = "final"
+            case _:
+                source = "processing"
+
         service = DataVerificationService(
             self.main_window.kiz_validator,
             self.log_manager_v2,
@@ -316,7 +461,7 @@ class SellsFBSWindow(BaseServiceWindow):
         self._run_async_step(
             service=service,
             target_method=service.verify,
-            kwargs={},
+            kwargs={"source": source},
             start_message="Проверка данных...",
             finish_message="Проверка завершена.",
             step_name="on_data_verification",
@@ -360,7 +505,7 @@ class SellsFBSWindow(BaseServiceWindow):
     def _on_prepare_finished(self, result=None) -> None:
         """Вызывается из _run_async_step.on_success после Подготовки.
 
-        Вход: result — результат service.prepare (не используется).
+        Вход: result — сведения о выгрузке либо None при продолжении.
         Выход: нет.
         Роль: меняет цвет кнопки Проверки на AFTER_PREPARE и
               включает её. Выполняется в UI-потоке.
@@ -371,6 +516,8 @@ class SellsFBSWindow(BaseServiceWindow):
             padding="8px 16px", border_radius=5, border="none",
         )
         self.btn_data_verification.setEnabled(True)
+        if result and result.get("successful_txt"):
+            self.set_status("Обработайте файлы в BestMark и переходите к следующему этапу")
 
     def _on_processing_finished(self, result=None) -> None:
         """Вызывается из _run_async_step.on_success после Обработки.

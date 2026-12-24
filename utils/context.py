@@ -75,6 +75,13 @@ class TaskContext:
     _enabled: set = field(init=False)
     _subfolder_cache: dict = field(init=False)
 
+    @staticmethod
+    def resolve_work_folder(target_dir, subfolder_template, today=None):
+        """Вычисляет путь и дату задачи без создания каталогов."""
+        today = today or date.today()
+        stamp = f"{today.day}_{today.month}_{today.year}"
+        return Path(target_dir) / stamp / subfolder_template.format(date=stamp), stamp
+
     def __post_init__(self) -> None:
         """Инициализирует дату, рабочую папку и кэш подпапок.
 
@@ -83,14 +90,10 @@ class TaskContext:
               Подпапки не создаются — они ленивые, через свойства.
         """
         self.today = date.today()
-        self.date_str = (
-            f"{self.today.day}_{self.today.month}_{self.today.year}"
+        folder, self.date_str = self.resolve_work_folder(
+            self.target_dir, self.subfolder_template, self.today,
         )
-
-        subfolder_name = self.subfolder_template.format(date=self.date_str)
-        self.work_folder = PathManager.ensure_dir(
-            Path(self.target_dir) / self.date_str / subfolder_name
-        )
+        self.work_folder = PathManager.ensure_dir(folder)
 
         # Разрешённые подпапки. «Логи» добавляется всегда:
         # LoggerV2 пишет туда отчёты и журналы.

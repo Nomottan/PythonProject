@@ -27,14 +27,17 @@ from utils.context import TaskContext
 from utils.documents.sales_xml_regenerator import SalesXmlGenerator
 from utils.file_helper import FileHelper, FilenameUtils
 from utils.excel_helper import (
-    ExcelHelper, WorkbookWriter, WorkbookOpener,
-)
-from utils.sales_file_generator import (
-    SalesFileKizReader, SalesFileRowsReader, KizFilterDetailsWriter,
+    ExcelHelper,
+    WorkbookWriter,
+    WorkbookOpener,
+    SalesFileKizReader,
+    SalesFileRowsReader,
+    KizFilterDetailsWriter,
     SalesFileGenerator,
+    PreFinalRow,
 )
 from utils.kiz_utils import KizUtils
-from utils.parsers import PreFinalRow, FileNameParser
+from utils.parsers import FileNameParser
 from utils.text_utils import TextUtils
 
 class SalesAccumulatorService:

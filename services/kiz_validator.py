@@ -9,25 +9,14 @@ KizStorage. Собственного состояния не хранит — в
 """
 
 from dataclasses import dataclass
-from enum import Enum
 from datetime import datetime
 from typing import Optional
 
+from models.validation_result import ValidationResult
 from storage.fbs_kiz_storage import KizStorage
+from utils.kiz_utils import KizUtils
 from utils.parsers import DateParser
 
-
-class ValidationResult(Enum):
-    """Результат валидации КИЗа для продажи.
-
-    ADDED — КИЗ прошёл валидацию; при apply_sale будет записан
-            в used_kiz.json.
-    SKIPPED_NO_RETURN — КИЗ уже продан и не возвращён → отсев.
-    SKIPPED_DATE_BEFORE_RETURN — дата продажи не позже даты возврата → отсев.
-    """
-    ADDED = "added"
-    SKIPPED_NO_RETURN = "skipped_no_return"
-    SKIPPED_DATE_BEFORE_RETURN = "skipped_date_before_return"
 
 @dataclass
 class SaleEvaluation:
@@ -96,9 +85,9 @@ class KizValidator:
 
     # ---------- Управление хранилищем ----------
 
-    def load(self) -> None:
-        """Загружает данные из used_kiz.json."""
-        self.storage.load()
+    def load(self, *, strict=False) -> None:
+        """В строгом режиме не подменяет ошибку чтения пустой базой."""
+        self.storage.load(strict=strict)
 
     def batch(self):
         """Прокси к KizStorage.batch().
@@ -121,22 +110,19 @@ class KizValidator:
         """
         return self.storage.clean_old_entries(months)
 
-    def remove_kizs(self, keys) -> int:
-        """Удаляет пачку КИЗов из хранилища.
-
-        Вход:
-            keys — итерируемое ключей (КИЗов).
-
-        Выход:
-            int — сколько записей реально удалено.
-
-        Роль:
-            Тонкая обёртка над KizStorage.remove_many. Своего
-            логирования нет: факт изменения памяти и пометка
-            dirty — ответственность storage. Сохранение на диск —
-            через self.batch() снаружи.
-        """
-        return self.storage.remove_many(keys)
+    def merge_sales(self, pending_sold, approved_for_db) -> int:
+        """Проверяет все разрешённые записи до изменения БД и группирует по GTIN."""
+        grouped = {}
+        for kiz in approved_for_db:
+            parts = KizUtils.parse_storage_kiz(kiz)
+            sold = pending_sold[kiz]
+            if parts is None or DateParser.parse_any(sold, ("%d-%m-%Y",)) is None:
+                raise ValueError(f"Некорректная запись в очереди КИЗов: {kiz}")
+            gtin, identifier = parts
+            grouped.setdefault(gtin, {})[identifier] = sold
+        if self._dry_run:
+            return 0
+        return self.storage.merge_sales(grouped)
 
     # ---------- Валидация для продаж (Отчёты МП и ЧЗ МП) ----------
 
@@ -241,7 +227,7 @@ class KizValidator:
                 sale_date=sale_str,
             )
 
-        if sale_dt > existing_returned_dt:
+        if sale_dt.date() > existing_returned_dt.date():
             self.storage.report(
                 f"Списание (возврат был раньше): {kiz}, "
                 f"продажа {sale_str}"

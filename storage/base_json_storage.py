@@ -82,8 +82,8 @@ class BaseJsonStorage:
 
     # ---------- Публичный API ----------
 
-    def load(self) -> None:
-        """Загружает данные из файла.
+    def load(self, *, strict=False) -> None:
+        """Загружает данные из файла. В режиме strict ошибку чтения получает вызывающий код.
 
         Роль:
             - Если файла нет — self._data = self._default_data().
@@ -104,6 +104,8 @@ class BaseJsonStorage:
             with open(self._file_path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
         except (json.JSONDecodeError, IOError, OSError) as e:
+            if strict:
+                raise
             # Битый файл — не роняем приложение, начинаем с дефолта.
             # При следующем save() файл перезапишется корректно.
             self._log_warning(
@@ -112,6 +114,8 @@ class BaseJsonStorage:
             self._data = self._default_data()
             return
 
+        if strict and not isinstance(raw, type(self._default_data())):
+            raise ValueError(f"Неверная структура файла {self._file_path.name}")
         data, changed = self._on_load(raw)
         self._data = data
 

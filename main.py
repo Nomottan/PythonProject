@@ -35,6 +35,7 @@ from ui.windows.dict_models_windows import (
     StaffWindow,
     CounterpartiesWindow)
 from ui.managers.window_manager import WindowManager
+from ui.windows.message_dialog import CriticalDialogDispatcher
 from ui.factories.factories import (
     ButtonFactory,
     LayoutEdge,
@@ -88,10 +89,12 @@ class MainWindow(QMainWindow):
         debug_enabled = self._read_debug_enabled()
 
         # --- Новая система логирования LoggerV2 ---
+        self._critical_dialog = CriticalDialogDispatcher(self)
         self.log_manager_v2 = LogManagerV2(
             debug_enabled=debug_enabled,
             paths=self.paths,
             active_child_getter=lambda: self.active_child,
+            critical_dialog=self._critical_dialog.show,
         )
         self.logger = self.log_manager_v2.create_logger_v2(
             source="MainWindow.main",

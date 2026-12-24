@@ -3,21 +3,25 @@
 
 Рабочий файл прогона: сохраняется в «Обработку» рабочей папки
 конкретной задачи, а не в Data/. Живёт только на время прогона.
-Используется ExportKizService (запись) и FinalizePricesService (чтение).
+Используется PreparationService (запись) и FinalProcessingService (чтение).
 """
 
 import json
+from math import isfinite
+from tempfile import NamedTemporaryFile
 from pathlib import Path
+
+from utils.log_tools.log_composer import LogComposer
 
 
 class FbsBufferPrices:
     """Буфер цен между выгрузкой КИЗов и финализацией.
 
-    Роль: переносит цены из ExportKizService в FinalizePricesService
+    Роль: переносит цены из PreparationService в FinalProcessingService
           через JSON-файл. Не постоянное хранилище: файл привязан
           к конкретной рабочей папке прогона.
 
-    Формат файла: {"seller_name": {"storage_kiz": int_price, ...}}.
+    Разделы history и current содержат цены по продавцам и коротким КИЗам.
     """
 
     FILENAME = "prices_from_mp.json"
@@ -26,47 +30,103 @@ class FbsBufferPrices:
         """Конструктор.
 
         Вход: processing_dir — папка «Обработка» рабочей папки прогона.
-              Именно сюда ExportKizService пишет prices_from_mp.json
-              и оттуда читает FinalizePricesService.
+              Именно сюда PreparationService пишет prices_from_mp.json
+              и оттуда читает FinalProcessingService.
         """
         self._path: Path = Path(processing_dir) / self.FILENAME
 
     # ---------- Публичный API ----------
 
-    def load(self) -> dict:
-        """Читает цены из файла.
+    @staticmethod
+    def merge(previous, incoming):
+        """Объединяет цены продавцов с приоритетом текущего отчёта."""
+        result = {name: prices.copy() for name, prices in previous.items()}
+        for name, prices in incoming.items():
+            result.setdefault(name, {}).update(prices)
+        return result
 
-        Выход: dict {seller_name: {storage_kiz: price}} или {} при
-               отсутствии / ошибке чтения.
+    @staticmethod
+    def _validate(data):
+        """Отсекает повреждённые словари до перезаписи буфера."""
+        if not isinstance(data, dict) or any(
+            not isinstance(prices, dict) or any(
+                type(price) not in (int, float) or not isfinite(price)
+                for price in prices.values()
+            ) for prices in data.values()
+        ):
+            raise ValueError("Неверная структура цен")
 
-        Роль: ошибки не поднимаются — вызывающий код работает
-              с пустым словарём. Это осознанно: прогон без цен
-              допустим (пользователь введёт среднюю вручную).
-        """
-        if not self._path.is_file():
-            return {}
+    def load_prices(self):
+        """За одно чтение возвращает накопленные и текущие цены."""
         try:
-            with open(self._path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (json.JSONDecodeError, IOError, OSError):
-            return {}
-        # Защита от битого корня: должен быть dict.
-        return data if isinstance(data, dict) else {}
+            with self._path.open(encoding="utf-8") as file:
+                data = json.load(file)
+            if isinstance(data, dict) and data.keys() == {"history", "current"}:
+                history, current = data["history"], data["current"]
+            else:
+                history, current = data, {}
+            self._validate(history)
+            self._validate(current)
+            return self.merge(history, current), current
+        except FileNotFoundError:
+            return {}, {}
+        except (ValueError, OSError) as error:
+            raise ValueError(
+                f"Не удалось прочитать ранее сохранённые цены. Файл: {self._path}. "
+                f"Ошибка: {error}. Перезапись буфера отменена во избежание потери данных."
+            ) from error
 
-    def save(self, data: dict) -> None:
-        """Записывает цены в файл.
+    def load(self, *, current_only=False):
+        """Читает все цены либо только цены текущей сессии."""
+        all_prices, current = self.load_prices()
+        return current if current_only else all_prices
 
-        Вход: data — dict {seller_name: {storage_kiz: price}}.
+    def accumulate(self, incoming, logger=None, *, stats=None, counters=None):
+        """Переносит прежние цены в историю без дублирования текущих КИЗов."""
+        self._validate(incoming)
+        history = self.load()
+        old = sum(map(len, history.values()))
+        added = updated = 0
+        for seller, prices in incoming.items():
+            previous = history.get(seller, {})
+            matches = previous.keys() & prices.keys()
+            new = len(prices) - len(matches)
+            changed = sum(previous[key] != prices[key] for key in matches)
+            if logger:
+                logger.report(
+                    f"{seller}: ранее сохранено {len(previous)}, добавлено {new}, "
+                    f"обновлено {changed}, всего {len(previous) + new}"
+                )
+            added += new
+            updated += changed
+            for key in matches:
+                del previous[key]
+            if not previous:
+                history.pop(seller, None)
+        self.save({"history": history, "current": incoming})
+        LogComposer.stats_summary(
+            logger, stats, "FbsBufferPrices",
+            {
+                "previous": old, "added": added,
+                "updated": updated, "total": old + added,
+            },
+            {
+                "previous": ["Цен предыдущих проходов"],
+                "added": ["Новых цен"],
+                "updated": ["Обновлённых цен"],
+                "total": ["Всего сохранено цен"],
+            },
+            counters=counters, title="Накопление цен:", include_zero=("total",),
+        )
 
-        Роль: ошибки пробрасываются — вызывающий код (ExportKizService)
-              сам решит, критично это или нет. Обычно логируется через
-              ctx.log и прогон продолжается.
-        """
-        # Папка должна существовать: processing_dir создаётся через
-        # TaskContext.processing_dir, но подстрахуемся.
+    def save(self, data):
+        """Атомарно заменяет JSON после успешной записи всех цен."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        with NamedTemporaryFile(dir=self._path.parent, delete_on_close=False,
+                                mode="w", encoding="utf-8") as file:
+            json.dump(data, file, ensure_ascii=False, indent=2, allow_nan=False)
+            file.close()
+            Path(file.name).replace(self._path)
 
     def clear(self) -> None:
         """Удаляет файл, если он есть.

@@ -9,144 +9,31 @@
 
 Роль в программе:
     Слой чтения данных для CompareService. Разбор Excel — в
-    ExcelHelper, разбор наименований — в ProductNameParser,
+    WorkbookReader, разбор наименований — в ProductNameParser,
     нормализация CSV — в CsvNormalizer. Здесь — только оркестрация
     чтения и маппинг строк в модели.
 """
 
 from pathlib import Path
 from datetime import date
-from typing import TYPE_CHECKING
 
-from utils.excel_helper import (
-    ExcelHelper, CsvNormalizer, WorkbookOpener, WorkbookWriter,
-)
+from .excel_report_workers import HeadersTableReader
+from ..excel_adapters import CsvNormalizer, XlsReader
+from ..workbook_opener import WorkbookOpener
+from ..workbook_reader import WorkbookReader
+from ..workbook_writer import WorkbookWriter
 from utils.parsers import ProductNameParser
 from utils.text_utils import TextUtils
-from utils.txt_helper import TextFileWriter  # NEW
+from utils.txt_helper import TextFileWriter
 from models.models import SupplyItem, Candidate
 
-if TYPE_CHECKING:
-    from services.subservices.logging import LoggerV2
-
-class HeadersTableReader:
-    """База для читателей Excel-таблиц с поиском заголовков.
-
-    Роль:
-        Общий каркас: открыть файл, найти строку заголовков,
-        проитерировать, построить items через _build_item.
-        Наследник задаёт _HEADER_VARIANTS, _REQUIRED_COLUMNS
-        и _build_item.
-
-    Атрибуты класса:
-        _HEADER_VARIANTS — {поле: [варианты заголовков]}.
-        _REQUIRED_COLUMNS — обязательные поля. Отсутствие → [].
-        _OPEN_DESCRIPTION — описание для WorkbookOpener.
-    """
-
-    _HEADER_VARIANTS: dict = {}
-    _REQUIRED_COLUMNS: tuple = ("name",)
-    _OPEN_DESCRIPTION: str = "файл"
-
-    @classmethod
-    def read(cls, file_path, brands_set, logger) -> list:
-        """Читает items из файла.
-
-        Вход:
-            file_path — путь к файлу.
-            brands_set — set[str] ключей брендов или None.
-            logger — LoggerV2 или None.
-
-        Выход:
-            list items. Пустой список при ошибке.
-        """
-        file_path = Path(file_path)
-        brands_set = brands_set or set()
-        items: list = []
-
-        if logger is not None:
-            logger.report(f"Загрузка из {file_path.name}")
-
-        wb = WorkbookOpener.open(
-            file_path, logger=logger,
-            description=cls._OPEN_DESCRIPTION, read_only=True,
-        )
-        if wb is None:
-            return []
-        try:
-            ws = wb.active
-            header_row, columns = ExcelHelper.find_header_row_and_columns(
-                ws, cls._HEADER_VARIANTS,
-            )
-            if header_row is None or columns is None:
-                if logger is not None:
-                    logger.warning("Не удалось найти заголовки таблицы.")
-                return []
-
-            if logger is not None:
-                logger.report(f"Заголовки найдены в строке {header_row}")
-                cls._log_columns(columns, logger)
-
-            for field in cls._REQUIRED_COLUMNS:
-                if columns.get(field) is None:
-                    if logger is not None:
-                        logger.warning(
-                            f"Не найдено обязательное поле '{field}'."
-                        )
-                    return []
-
-            for row in ws.iter_rows(min_row=header_row + 1,
-                                     values_only=True):
-                if cls._should_skip_row(row, columns):
-                    continue
-                item = cls._build_item(row, columns, brands_set)
-                if item is not None:
-                    items.append(item)
-        finally:
-            try:
-                wb.close()
-            except Exception:
-                pass
-
-        if logger is not None:
-            logger.report(f"Загружено: {len(items)}")
-            if items:
-                logger.report("Первые 5:")
-                for i, item in enumerate(items[:5]):
-                    logger.report(
-                        f"  {i + 1}. {cls._format_item_for_log(item)}"
-                    )
-        return items
-
-    # ---------- Точки переопределения ----------
-
-    @classmethod
-    def _should_skip_row(cls, row, columns) -> bool:
-        """Пропустить ли строку. По умолчанию — False."""
-        return False
-
-    @classmethod
-    def _build_item(cls, row, columns, brands_set):
-        """Построить item из строки. Обязательно переопределить."""
-        raise NotImplementedError
-
-    @classmethod
-    def _log_columns(cls, columns, logger) -> None:
-        """Залогировать распознанные столбцы. Можно переопределить."""
-        if logger is not None:
-            logger.report(f"Столбцы: {columns}")
-
-    @classmethod
-    def _format_item_for_log(cls, item) -> str:
-        """Формат элемента для лога «Первые 5». Можно переопределить."""
-        return str(item)
 
 class SupplyItemsReader(HeadersTableReader):
     """Читает товары из копии листа поставки.
 
     Роль:
         Открывает Excel через WorkbookOpener.open, ищет строку
-        заголовков через ExcelHelper.find_header_row_and_columns,
+        заголовков через WorkbookReader.find_header_row_and_columns,
         читает строки, разбирает наименование через ProductNameParser.
         Возвращает список SupplyItem. Заголовки не найдены — warning
         и пустой список.
@@ -346,7 +233,7 @@ class ConsolidatedSupplyBuilder:
             Точный перенос CompareService.build_consolidated_supply.
             Логи некорректных CSV-строк — в
             output_dir/log_некорректные_строки_{stem}.txt. Финальный
-            файл — через ExcelHelper.create_report_workbook, столбец
+            файл — через WorkbookWriter.create, столбец
             «Серийный номер» пропускается через
             TextUtils.clean_invalid_excel_chars.
         """
@@ -500,9 +387,11 @@ class ConsolidatedSupplyBuilder:
             return
 
         try:
-            ws = wb.active
-            header_row, columns = ExcelHelper.find_header_row_and_columns(
+            ws = wb if isinstance(wb, XlsReader) else wb.active
+            header_row, columns = WorkbookReader.find_header_row_and_columns(
                 ws, ConsolidatedSupplyBuilder._EXCEL_HEADER_VARIANTS,
+                required_fields=("name",),
+                early_exit_pairs=(("name", "shk"), ("name", "count")),
             )
             if header_row is None or columns is None:
                 if logger is not None:

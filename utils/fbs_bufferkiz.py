@@ -6,7 +6,7 @@
     PreparationService собирает решения evaluate_for_sale
     и складывает их сюда;
     FinalProcessingService после создания ИТОГ-файлов
-    применяет их к used_kiz.json и удаляет буфер.
+    сохраняет незавершённые записи и удаляет пустой буфер.
 
 Формат: {31-символьный КИЗ: "DD-MM-YYYY"}.
 """
@@ -21,8 +21,7 @@ class FbsBufferKiz:
     Роль:
         Переносит решения «КИЗ продан» из «Подготовки» в «Обработку»
         через JSON-файл. Не постоянное хранилище: файл привязан
-        к конкретной рабочей папке прогона и удаляется после
-        успешной записи в used_kiz.json.
+        к конкретной рабочей папке и сохраняется до опустошения.
 
     Поля:
         _path: Path — путь к pending_kiz.json.
@@ -45,27 +44,27 @@ class FbsBufferKiz:
     # ---------- Публичный API ----------
 
     def load(self) -> dict:
-        """Читает буфер.
-
-        Вход: нет.
-
-        Выход:
-            dict {31-символьный КИЗ: "DD-MM-YYYY"} или {} при
-            отсутствии файла, ошибке чтения или неверном корне.
-
-        Роль:
-            Ошибки не пробрасываются: вызывающий код работает
-            с пустым словарём. Пустой буфер означает «нечего
-            применять».
-        """
-        if not self._path.is_file():
-            return {}
+        """Отсутствующий буфер даёт пустой словарь. Ошибки чтения прерывают обработку."""
         try:
-            with open(self._path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (json.JSONDecodeError, IOError, OSError):
+            with self._path.open(encoding="utf-8") as file:
+                data = json.load(file)
+        except FileNotFoundError:
             return {}
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            raise ValueError(f"Неверная структура {self.FILENAME}")
+        return data
+
+    def retain(self, pending_sold, excluded, written):
+        """Обновляет плоский JSON только после подтверждения сохранения БД."""
+        remaining = {
+            kiz: day for kiz, day in pending_sold.items()
+            if kiz not in excluded and kiz not in written
+        }
+        if remaining:
+            self.save(remaining)
+        else:
+            self.clear()
+        return len(remaining)
 
     def save(self, data: dict) -> None:
         """Атомарно записывает буфер.

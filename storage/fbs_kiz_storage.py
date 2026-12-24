@@ -3,8 +3,8 @@
 
 Формат хранения: {GTIN: {ID: {"sold": "DD-MM-YYYY", "return": "DD-MM-YYYY"}}}.
 Поля ленивые: отсутствующий ключ означает None.
-Публичный API: get, add_or_update, remove_many, clear, batch, save,
-clean_old_entries, count, full_kizs, info, report, warning.
+Публичный API: get, add_or_update, merge_sales, clear, batch, save,
+clean_old_entries, count, info, report, warning.
 
 Логирование — через LoggerV2. Публичные каналы info/report/warning
 оставлены для KizValidator: он транслирует свои сообщения в хранилище.
@@ -33,10 +33,10 @@ class KizStorage(DictJsonStorage):
         _data: dict[str, dict[str, dict]] — данные в памяти.
         _batcher: Batcher — менеджер отложенной записи.
 
-    Публичный API: get, add_or_update, remove_many, clear, batch, save,
-    clean_old_entries, count, full_kizs, info, report, warning.
+    Публичный API: get, add_or_update, merge_sales, clear, batch, save,
+    clean_old_entries, count, info, report, warning.
     get_all() унаследован от DictJsonStorage и возвращает вложенное
-    представление; для плоского множества КИЗов — full_kizs().
+    представление.
     """
 
     # Порог промежуточного сохранения внутри батча. При долгом прогоне
@@ -258,38 +258,36 @@ class KizStorage(DictJsonStorage):
             self._drop_empty_bucket(gtin)
         self._batcher.mark_dirty()
 
-    def remove_many(self, keys) -> int:
-        """Удаляет пачку записей по ключам.
+    def merge_sales(self, grouped: dict) -> int:
+        """Сохраняет продажи за один вызов с заменой только указанных записей.
 
         Вход:
-            keys — итерируемое 31-символьных КИЗов. Пустое → no-op.
-
-        Выход:
-            int — сколько записей реально удалено (отсутствующие
-            и невалидные ключи не считаются).
-
+            grouped — словарь GTIN → идентификатор → дата продажи.
         Роль:
-            Единая точка массового удаления. Разбирает каждый КИЗ
-            на GTIN и ID, удаляет запись и опустевший бакет.
-            Правки — только в памяти и через _batcher.mark_dirty().
-            save() не вызывается: сохранение на диск делает либо
-            внешний batch(), либо явный flush().
+            Копируются только затронутые группы. Новая продажа сбрасывает
+            возврат. До замены файла прежнее состояние доступно для отката.
         """
-        removed = 0
-        for kiz in keys:
-            parsed = KizUtils.parse_storage_kiz(kiz)
-            if parsed is None:
-                continue
-            gtin, identifier = parsed
-            bucket = self._data.get(gtin)
-            if not bucket or identifier not in bucket:
-                continue
-            del bucket[identifier]
-            removed += 1
-            self._drop_empty_bucket(gtin)
-        if removed > 0:
-            self._batcher.mark_dirty()
-        return removed
+        if not grouped:
+            return 0
+        previous = self._data
+        merged = previous.copy()
+        count = 0
+        for gtin, sales in grouped.items():
+            bucket = previous.get(gtin, {}).copy()
+            for identifier, sold in sales.items():
+                record = bucket.get(identifier, {}).copy()
+                self._set_field(record, "sold", sold)
+                self._set_field(record, "return", None)
+                bucket[identifier] = record
+                count += 1
+            merged[gtin] = bucket
+        self._data = merged
+        try:
+            super().save()
+        except Exception:
+            self._data = previous
+            raise
+        return count
 
     def clean_old_entries(self, months: int = 1) -> int:
         """Удаляет записи старше N месяцев по дате продажи.
@@ -358,22 +356,6 @@ class KizStorage(DictJsonStorage):
             «база не пуста». Не собирает полные КИЗы.
         """
         return sum(len(bucket) for bucket in self._data.values())
-
-    def full_kizs(self) -> set:
-        """Возвращает множество полных 31-символьных КИЗов.
-
-        Вход: нет.
-        Выход:
-            set[str] — все КИЗы, восстановленные из GTIN и ID.
-
-        Роль:
-            Замена set(get_all().keys()) для сверки и фильтрации.
-        """
-        result = set()
-        for gtin, bucket in self._data.items():
-            for identifier in bucket:
-                result.add(KizUtils.build_storage_kiz(gtin, identifier))
-        return result
 
     def clear(self) -> None:
         """Очищает хранилище и сохраняет пустой файл."""

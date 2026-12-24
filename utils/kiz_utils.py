@@ -1,22 +1,41 @@
+"""
+Утилиты обработки кодов идентификации товаров.
+
+Роль в программе:
+    Очистка и нормализация КИЗов, преобразование полного
+    представления в формат хранения, извлечение GTIN
+    и идентификатора, обработка вхождений и поиск дублей.
+
+    Поддерживает опциональную статистику очистки
+    и диагностическое логирование.
+"""
+
 import re
-from pathlib import Path
-from typing import List, Optional
-from utils.text_utils import TextUtils
+from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime
-from services.subservices.logging import LoggerV2
+from datetime import date
+from pathlib import Path
+from typing import Optional
+
+from models.kiz_models import KizProcessingData
+from utils.text_utils import TextUtils
+
 
 class KizUtils:
     """Утилиты для работы с КИЗами.
 
-    Класс ведёт опциональную статистику обработки. Сервис перед
-    началом вызывает start_stats(), после — pop_stats() и логирует
-    итог через logger.info(). Это позволяет собрать агрегат без
-    прокидывания счётчиков через параметры каждого вызова.
-
-    Статистика — class-level состояние. Включается явно, поэтому
-    случайные вызовы clean_kiz_* вне сессии сбора не засоряют счётчики.
+    Для чтения отчётов принимает обработчик счётчиков on_count.
+    При его наличии глобальная сессия возвратов и импорта не меняется.
     """
+
+    @classmethod
+    def _count(cls, on_count, name, delta=1):
+        """Направляет событие в переданный счётчик либо активную сессию."""
+        if on_count is not None:
+            on_count(name, delta)
+        elif cls._stats_enabled:
+            cls._stats[name] += delta
+
     _stats_enabled: bool = False
     _stats: dict = {}
     _KIZ_START_PATTERN = re.compile(r'01\d{14}21')
@@ -58,7 +77,7 @@ class KizUtils:
         return result
 
     @staticmethod
-    def _validate_length(raw, logger=None):
+    def _validate_length(raw, logger=None, on_count=None):
         """Проверяет и нормализует вход clean_kiz_full.
 
         Вход:
@@ -76,8 +95,7 @@ class KizUtils:
             return None
         cleaned = str(raw).strip()
         if len(cleaned) < 31:
-            if KizUtils._stats_enabled:
-                KizUtils._stats["dropped_short"] += 1
+            KizUtils._count(on_count, "dropped_short", 1)
             if logger is not None:
                 logger.debug(
                     f"КИЗ отброшен: короче 31 символа "
@@ -120,7 +138,7 @@ class KizUtils:
         return fragments
 
     @classmethod
-    def _process_fragment(cls, frag, logger):
+    def _process_fragment(cls, frag, logger, on_count=None):
         """Обрабатывает один фрагмент слипшейся строки.
 
         Вход: frag — фрагмент; logger — LoggerV2 или None.
@@ -135,8 +153,7 @@ class KizUtils:
             if pos_01 != -1 and len(frag) - pos_01 >= 31:
                 frag = frag[pos_01:]
             else:
-                if cls._stats_enabled:
-                    cls._stats["dropped_no_01"] += 1
+                KizUtils._count(on_count, "dropped_no_01", 1)
                 if logger is not None:
                     logger.debug(
                         f"КИЗ отброшен: не начинается с 01 и нет "
@@ -144,16 +161,14 @@ class KizUtils:
                     )
                 return None
         if len(frag) < 31:
-            if cls._stats_enabled:
-                cls._stats["dropped_short"] += 1
+            KizUtils._count(on_count, "dropped_short", 1)
             if logger is not None:
                 logger.debug(
                     f"КИЗ отброшен: фрагмент короче 31: {frag[:30]}..."
                 )
             return None
         if TextUtils.is_cyrillic(frag):
-            if cls._stats_enabled:
-                cls._stats["transliterated"] += 1
+            KizUtils._count(on_count, "transliterated", 1)
             if logger is not None:
                 logger.debug(
                     f"КИЗ транслитерирован: {frag[:30]}..."
@@ -164,8 +179,7 @@ class KizUtils:
             ch for ch in frag if 32 <= ord(ch) <= 126
         )
         if len(cleaned_frag) < 31:
-            if cls._stats_enabled:
-                cls._stats["dropped_short"] += 1
+            KizUtils._count(on_count, "dropped_short", 1)
             if logger is not None:
                 logger.debug(
                     f"КИЗ отброшен после очистки непечатаемых "
@@ -175,78 +189,158 @@ class KizUtils:
         return cleaned_frag
 
     @staticmethod
-    def clean_kiz_full(raw: str,
-                       logger: Optional[LoggerV2] = None) -> List[str]:
-        """Полная очистка КИЗа.
+    def clean_kiz_full(
+            raw: str,
+            logger=None,
+            *,
+            on_count=None,
+            split_glued: bool = True,
+    ) -> list[str]:
+        """Очищает КИЗы с сохранением полного представления.
 
         Вход:
-            raw — исходная строка КИЗа (возможно, несколько слипшихся).
-            logger — опциональный LoggerV2. Если передан, детальные
-                     события (отбрасывание, транслитерация) уходят
-                     на уровне DEBUG.
+            on_count — обработчик (имя счётчика, приращение) либо None.
+            raw — исходная строка КИЗа.
+            logger — опциональный логгер для диагностики.
+            split_glued — выполнять разделение склеенных КИЗов.
+                          По умолчанию включено.
 
-        Выход: список очищенных полных КИЗов (без обрезания). Пустой
-               список, если КИЗ некорректен или ни один фрагмент
-               не прошёл очистку.
+        Выход:
+            Список очищенных полных КИЗов без обрезания.
+            Пустой список, если очистка не дала результатов.
 
-        Роль: оркестратор из 4 шагов: _validate_length →
-              _strip_control_chars → _split_glued → _process_fragment.
-              Каждый фрагмент добавляется отдельным элементом через
-              result.append — без склейки и перезаписи.
+        Роль:
+            Последовательная проверка длины, удаление
+            управляющих символов, опциональное разделение
+            склеенных КИЗов и обработка каждого фрагмента.
         """
-        cleaned = KizUtils._validate_length(raw, logger=logger)
+        cleaned = KizUtils._validate_length(raw, logger=logger, on_count=on_count)
         if cleaned is None:
             return []
 
         stripped = KizUtils._strip_control_chars(cleaned)
-        fragments = KizUtils._split_glued(stripped)
+        fragments = (
+            KizUtils._split_glued(stripped)
+            if split_glued else (stripped,)
+        )
 
         result = []
         for frag in fragments:
-            processed = KizUtils._process_fragment(frag, logger)
+            processed = KizUtils._process_fragment(frag, logger, on_count)
             if processed is not None:
                 result.append(processed)
 
-        if KizUtils._stats_enabled:
-            KizUtils._stats["processed"] += len(result)
+        KizUtils._count(on_count, "processed", len(result))
 
         return result
 
     @staticmethod
-    def clean_kiz_for_storage(raw: str,
-                              logger: Optional[LoggerV2] = None) -> List[str]:
-        """Очищает КИЗ, обрезает до 31 символа и проверяет маску.
+    def extract_storage_kiz(
+            full_kiz: str,
+            logger=None, *, on_count=None,
+    ) -> str | None:
+        """Извлекает короткое представление очищенного КИЗа.
+
+        Вход:
+            on_count — обработчик (имя счётчика, приращение) либо None.
+            full_kiz — предварительно очищенный КИЗ.
+            logger — опциональный логгер для диагностики.
+
+        Выход:
+            Валидный 31-символьный КИЗ или None
+            при несоответствии маске хранения.
+
+        Роль:
+            Получение идентификатора КИЗа без повторной
+            нормализации, разделения и транслитерации.
+            При несоответствии маске обновляет dropped_mask
+            и передаёт диагностическое сообщение в debug.
+        """
+        storage_kiz = full_kiz[:31]
+
+        if not KizUtils.is_valid_storage_kiz(storage_kiz):
+            KizUtils._count(on_count, "dropped_mask", 1)
+
+            if logger is not None:
+                logger.debug(
+                    f"КИЗ отброшен по маске: {storage_kiz}"
+                )
+
+            return None
+
+        return storage_kiz
+
+    @staticmethod
+    def clean_kiz_pairs(
+            raw: str,
+            logger=None,
+            *,
+            on_count=None,
+            split_glued: bool = False,
+    ) -> Iterator[tuple[str, str]]:
+        """Формирует связанные представления очищенных КИЗов.
+
+        Вход:
+            on_count — обработчик (имя счётчика, приращение) либо None.
+            raw — исходная строка КИЗа.
+            logger — опциональный логгер для диагностики.
+            split_glued — разделять склеенные КИЗы.
+                          По умолчанию ожидается один КИЗ.
+
+        Выход:
+            Итератор пар (storage_kiz, full_kiz).
+            Пары с невалидным коротким представлением
+            пропускаются.
+
+        Роль:
+            Однократная нормализация исходных данных
+            с сохранением соответствия короткого и полного
+            представлений каждого КИЗа.
+        """
+        full_list = KizUtils.clean_kiz_full(
+            raw, logger=logger, split_glued=split_glued, on_count=on_count,
+        )
+
+        for full_kiz in full_list:
+            storage_kiz = KizUtils.extract_storage_kiz(
+                full_kiz, logger=logger, on_count=on_count,
+            )
+            if storage_kiz is not None:
+                yield storage_kiz, full_kiz
+
+    @staticmethod
+    def clean_kiz_for_storage(
+            raw: str,
+            logger=None,
+            *,
+            split_glued: bool = True,
+    ) -> list[str]:
+        """Очищает КИЗы и приводит к формату хранения.
 
         Вход:
             raw — исходная строка КИЗа.
-            logger — опциональный LoggerV2 (прокидывается в clean_kiz_full).
+            logger — опциональный логгер для диагностики.
+            split_glued — разделять склеенные КИЗы.
+                          По умолчанию включено.
 
         Выход: список валидных 31-символьных КИЗов.
 
-        Роль: финальная подготовка КИЗа для хранения в used_kiz.json.
-              Вся детальная диагностика и счётчики dropped_short /
-              dropped_no_01 / transliterated — в clean_kiz_full.
-              Здесь после обрезки до 31 символа проверяется маска
-              ^01\\d{14}21[\\x20-\\x7e]{13}$; невалидные отбрасываются
-              со счётчиком dropped_mask и debug-сообщением.
+        Роль: получение коротких представлений через
+              clean_kiz_full() и extract_storage_kiz()
+              без формирования промежуточных пар.
         """
-        full_list = KizUtils.clean_kiz_full(raw, logger=logger)
-        if not full_list:
-            return []
+        full_list = KizUtils.clean_kiz_full(
+            raw, logger=logger, split_glued=split_glued,
+        )
+
         result = []
         for full_kiz in full_list:
-            if len(full_kiz) < 31:
-                continue
-            storage_kiz = full_kiz[:31]
-            if not KizUtils.is_valid_storage_kiz(storage_kiz):
-                if KizUtils._stats_enabled:
-                    KizUtils._stats["dropped_mask"] += 1
-                if logger is not None:
-                    logger.debug(
-                        f"КИЗ отброшен по маске: {storage_kiz}"
-                    )
-                continue
-            result.append(storage_kiz)
+            storage_kiz = KizUtils.extract_storage_kiz(
+                full_kiz, logger=logger,
+            )
+            if storage_kiz is not None:
+                result.append(storage_kiz)
+
         return result
 
     @staticmethod
@@ -369,14 +463,119 @@ class KizUtils:
         return kiz[2:16]
 
     @staticmethod
-    def filter_for_removal(kiz_to_brand_data, brand_key_to_brand,
-                           logger=None):
+    def merge_processing_data(
+            current: KizProcessingData,
+            incoming: KizProcessingData,
+            *,
+            priority_status: str | None = None,
+            priority_reason: str | None = None,
+    ) -> None:
+        """Дополняет данные одного КИЗа сведениями из следующего вхождения.
+
+        Роль:
+            Разные продавцы образуют конфликт. Для остальных полей сохраняется
+            первое заполненное значение с учётом заданных приоритетов.
+        """
+        if (current.seller is not None and incoming.seller is not None
+                and current.seller != incoming.seller):
+            current.conflict = True
+            return
+
+        current.conflict |= incoming.conflict
+        if current.seller is None:
+            current.seller = incoming.seller
+        if not current.brand:
+            current.brand = incoming.brand
+        if current.status is None or (
+                priority_status is not None and incoming.status == priority_status
+        ):
+            current.status = incoming.status
+        if current.exclusion_reason is None or (
+                priority_reason is not None and incoming.exclusion_reason == priority_reason
+        ):
+            current.exclusion_reason = incoming.exclusion_reason
+
+    @classmethod
+    def merge_processing(
+            cls,
+            target: dict[str, KizProcessingData],
+            source: dict[str, KizProcessingData],
+            *,
+            allowed_keys=None,
+            priority_status: str | None = None,
+            priority_reason: str | None = None,
+    ) -> None:
+        """Объединяет результаты источников в target без копирования моделей.
+
+        Вход:
+            allowed_keys — допустимые ключи либо None для всех записей.
+            priority_status, priority_reason — приоритеты при повторе КИЗа.
+        """
+        for kiz, data in source.items():
+            if allowed_keys is not None and kiz not in allowed_keys:
+                continue
+            current = target.get(kiz)
+            if current is None:
+                target[kiz] = data
+                continue
+            cls.merge_processing_data(
+                current, data,
+                priority_status=priority_status,
+                priority_reason=priority_reason,
+            )
+
+    @staticmethod
+    def iter_eligible(
+            data: dict[str, KizProcessingData],
+            *, sellers=None, statuses=None,
+    ) -> Iterator[tuple[str, KizProcessingData]]:
+        """Выдаёт пары КИЗ и результат без конфликтов и причин исключения.
+
+        Вход:
+            sellers, statuses — допустимые продавцы и статусы либо None.
+        """
+        for kiz, item in data.items():
+            if item.conflict or item.exclusion_reason is not None:
+                continue
+            if sellers is not None and item.seller not in sellers:
+                continue
+            if statuses is not None and item.status not in statuses:
+                continue
+            yield kiz, item
+
+    @staticmethod
+    def collect_processing_stats(
+            data: dict[str, KizProcessingData], stats, reason_keys, logger=None,
+            *, status_keys=None, conflict_message=None,
+    ) -> None:
+        """Учитывает каждую причину один раз и выводит детализацию при наличии логгера.
+
+        Вход:
+            reason_keys — соответствие причин исключения счётчикам Stats.
+            status_keys — необязательные счётчики статусов допустимых КИЗов.
+            conflict_message — шаблон предупреждения с полем {kiz}.
+        """
+        for kiz, item in data.items():
+            if item.conflict:
+                if logger is not None and conflict_message:
+                    logger.warning(conflict_message.format(kiz=kiz))
+                continue
+            reason = item.exclusion_reason
+            if reason is not None:
+                stats.inc(reason_keys[reason])
+                if logger is not None:
+                    seller = item.seller or "продавец неизвестен"
+                    logger.report(f"{seller} · {kiz} · исключён из очереди · {reason}")
+            elif status_keys and item.status in status_keys:
+                stats.inc(status_keys[item.status])
+
+    @staticmethod
+    def filter_for_removal(kiz_brands, brands, logger=None):
         """Отбирает КИЗы, чей бренд помечен requires_saving=False.
 
         Вход:
-            kiz_to_brand_data — dict[str, tuple[str, str]]:
-                {kiz: (нормализованный_ключ, сырая_строка_бренда)}.
-            brand_key_to_brand — dict[str, Brand]: {normalized_key: Brand}.
+            kiz_brands — последовательность пар (КИЗ, исходное название бренда).
+            brands — бренды в порядке приоритета при совпадении ключей.
             logger — LoggerV2 или None.
 
         Выход:
@@ -409,17 +608,24 @@ class KizUtils:
 
         # Строим маппинг агрессивно нормализованных ключей
         clean_mapping = {}
-        for brand in set(brand_key_to_brand.values()):
+        for brand in brands:
             for key in brand.get_all_keys():
                 ck = TextUtils.normalize_for_brand_matching(key)
-                if ck and ck not in clean_mapping:
-                    clean_mapping[ck] = brand
+                if not ck:
+                    continue
+                first = clean_mapping.setdefault(ck, brand)
+                if first is not brand and logger is not None:
+                    logger.warning(
+                        f"Ключ '{key}' уже привязан к объекту "
+                        f"'{first}'. Игнорируем дубликат у '{brand}'."
+                    )
 
         # Сортируем ключи по убыванию длины, чтобы самое длинное
         # совпадение (например, "nike air") имело приоритет над коротким ("nike")
         sorted_clean_keys = sorted(clean_mapping.keys(), key=len, reverse=True)
 
-        for kiz, (brand_key, raw_brand) in kiz_to_brand_data.items():
+        for kiz, raw_brand in kiz_brands:
+            stats["total"] += 1
             if not raw_brand:
                 stats["empty_brand"] += 1
                 continue
@@ -477,7 +683,6 @@ class KizUtils:
                         f"Brand {brand.name} → сохранён"
                     )
 
-        stats["total"] = len(kiz_to_brand_data)
         stats["unique_recognized"] = len(recognized_brands)
         stats["top_deleted"] = sorted(
             top_deleted.items(), key=lambda x: -x[1],
@@ -485,144 +690,45 @@ class KizUtils:
 
         return to_delete, stats, brands_unknown
 
-@dataclass
+@dataclass(slots=True)
 class ChosenKiz:
-    """Выбранное вхождение КИЗа из группы дубликатов.
+    """Выбранное вхождение с ценой из той же строки и числом повторов."""
 
-    Роль:
-        Результат выбора «самого позднего» вхождения одного и того
-        же storage_kiz из листа «КИЗ» отчёта МП. Возвращается
-        методом KizOccurrences.pick_latest и используется
-        WBReportReader/OZONReportReader для валидации и записи
-        в буфер цен.
-
-    Поля:
-        full_kiz — полный КИЗ выбранного вхождения.
-        sale_date_str — дата продажи в формате «%H:%M:%S %d.%m.%Y»
-                        или None, если дату не удалось получить.
-        price — цена из отчёта, если она числовая и положительная;
-                иначе None.
-        skipped_dup_count — сколько вхождений той же группы были
-                            отброшены как дубликаты (len(group) - 1).
-    """
     full_kiz: str
-    sale_date_str: Optional[str]
-    price: Optional[float]
+    sale_date: date | None
+    price: float | None
     skipped_dup_count: int
 
+
 class KizOccurrences:
-    """Группировка вхождений КИЗов из отчёта МП.
+    """Группы вхождений по короткому КИЗу в пределах одного файла."""
 
-    Роль:
-        Собирает все вхождения одного storage_kiz из листа «КИЗ»
-        (WB) или «Отчет» (Ozon). Из группы выбирается одно —
-        с самым поздним ключом сортировки. Остальные считаются
-        дубликатами.
+    def __init__(self):
+        """Создаёт пустой индекс вхождений."""
+        self._entries = {}
 
-        Ключ сортировки — полиморфный: для WB это строка task_num
-        (дата берётся из отдельного словаря task_to_date), для
-        Ozon — уже готовый datetime из ячейки. Логику извлечения
-        ключа задаёт вызывающий через key_func в pick_latest.
+    def add(self, storage_kiz, full_kiz, sale_date: date | None, price=None):
+        """Сохраняет полное представление, календарную дату и цену вместе."""
+        self._entries.setdefault(storage_kiz, []).append((full_kiz, sale_date, price))
 
-    Поля:
-        _entries — dict[storage_kiz, list[tuple[full_kiz, sort_value, price]]].
-                   sort_value: str (WB) или datetime (Ozon).
-    """
-
-    def __init__(self) -> None:
-        """Конструктор.
-
-        Вход: нет.
-        Роль: создаёт пустую структуру — словарь групп.
-        """
-        self._entries: dict[
-            str, List[tuple[str, object, Optional[float]]]
-        ] = {}
-
-    def add(self, storage_kiz: str, full_kiz: str,
-            sort_value, price_value: Optional[float]) -> None:
-        """Добавляет одно вхождение КИЗа.
-
-        Вход:
-            storage_kiz — 31-символьный КИЗ, используется как ключ группы.
-            full_kiz — полный КИЗ этого вхождения.
-            sort_value — ключ сортировки: task_num (str) для WB
-                         или datetime для Ozon.
-            price_value — цена из отчёта или None.
-
-        Выход: нет.
-        Роль: накапливает вхождения. Группа создаётся лениво
-              через setdefault.
-        """
-        self._entries.setdefault(storage_kiz, []).append(
-            (full_kiz, sort_value, price_value)
-        )
-
-    def pick_latest(self, storage_kiz: str, key_func) -> Optional[ChosenKiz]:
-        """Выбирает самое позднее вхождение из группы.
-
-        Вход:
-            storage_kiz — ключ группы.
-            key_func — Callable[[tuple], Optional[datetime]]. Извлекает
-                       ключ сортировки из entry (full_kiz, sort_value,
-                       price). Возвращает datetime или None.
-
-        Выход:
-            ChosenKiz выбранного вхождения либо None, если группы нет.
-
-        Роль:
-            Сортирует вхождения группы по дате в порядке убывания
-            и берёт первое. Если key_func вернул None — считается
-            datetime.min (самое раннее), чтобы такое вхождение
-            ушло в конец. sale_date_str формируется из datetime
-            в формате «%H:%M:%S %d.%m.%Y»; если ключ не дал
-            datetime — None. skipped_dup_count = len(group) - 1.
-            sorted(reverse=True) — stable: при равенстве ключей
-            порядок сохраняется («при равенстве — первое»).
-        """
+    def pick_latest(self, storage_kiz: str) -> ChosenKiz | None:
+        """Выбирает позднюю дату, затем длинный КИЗ, при равенстве первую строку."""
         entries = self._entries.get(storage_kiz)
         if not entries:
             return None
-
-        def _sort_key(entry) -> datetime:
-            """Ключ сортировки: datetime вхождения; datetime.min при None."""
-            dt = key_func(entry)
-            return dt or datetime.min
-
-        entries_sorted = sorted(entries, key=_sort_key, reverse=True)
-        chosen = entries_sorted[0]
-        full_kiz, _sort_value, price_value = chosen
-
-        dt = key_func(chosen)
-        sale_date_str = (
-            dt.strftime("%H:%M:%S %d.%m.%Y") if dt is not None else None
+        full, day, price = max(
+            entries, key=lambda entry: (entry[1] or date.min, len(entry[0])),
         )
+        return ChosenKiz(full, day, price, len(entries) - 1)
 
-        return ChosenKiz(
-            full_kiz=full_kiz,
-            sale_date_str=sale_date_str,
-            price=price_value,
-            skipped_dup_count=len(entries) - 1,
-        )
+    def __iter__(self):
+        """Обходит короткие КИЗы в порядке появления."""
+        return iter(self._entries)
 
-    def total(self) -> int:
-        """Количество уникальных КИЗов.
-
-        Вход: нет.
-        Выход: len(self._entries).
-        Роль: используется сервисом для итоговой статистики.
-        """
+    def __len__(self):
+        """Возвращает число уникальных коротких КИЗов."""
         return len(self._entries)
 
-    def items(self):
-        """Итератор по парам (storage_kiz, entries).
-
-        Вход: нет.
-        Выход: view dict.items().
-        Роль: даёт вызывающему коду пройти по всем группам и
-              выбрать по каждой через pick_latest.
-        """
-        return self._entries.items()
 
 class KizDuplicatesFinder:
     """Поиск дублей КИЗов в файлах продаж.
@@ -635,11 +741,13 @@ class KizDuplicatesFinder:
     """
 
     @staticmethod
-    def find(sales_dir, logger) -> tuple:
+    def find(sales_dir, logger, *, row_counts=None) -> tuple:
         """Находит внутрифайловые и межфайловые дубли КИЗов.
 
         Вход:
             sales_dir — Path к папке «Продажи».
+            row_counts — выходной словарь числа строк с КИЗом по файлам.
+                         None вместо числа обозначает ошибку открытия.
             logger — LoggerV2 или None.
 
         Выход:
@@ -664,7 +772,7 @@ class KizDuplicatesFinder:
             return {}, {}
 
         # Lazy import — см. докстринг.
-        from utils.sales_file_generator import SalesFileKizReader
+        from utils.excel_helper import SalesFileKizReader
 
         files = sorted(sales_dir.glob("*.xlsx"))
         if not files:
@@ -675,6 +783,8 @@ class KizDuplicatesFinder:
 
         for file_path in files:
             counts = SalesFileKizReader.read_with_counts(file_path)
+            if row_counts is not None:
+                row_counts[file_path] = sum(counts.values()) if counts is not None else None
             if not counts:
                 continue
 
@@ -702,9 +812,10 @@ class KizDuplicatesFinder:
 
         if inter_file and logger is not None:
             for kiz, paths in inter_file.items():
-                names = [p.name for p in paths]
                 logger.debug(
-                    f"KizDuplicatesFinder: {kiz} встречается "
-                    f"в {len(paths)} файлах: {names}"
+                    lambda: (
+                        f"KizDuplicatesFinder: {kiz} встречается "
+                        f"в {len(paths)} файлах: {[p.name for p in paths]}"
+                    )
                 )
         return intra_file, inter_file

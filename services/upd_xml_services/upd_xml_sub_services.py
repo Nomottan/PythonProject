@@ -15,7 +15,7 @@ from typing import Optional
 
 from models.upd_xml_file_models import FileProcessResult
 from utils.documents.upd_xml_file_utils import UpdXmlFileUtils
-from utils.excel_helper import ExcelHelper, WorkbookOpener
+from utils.excel_helper import ExcelWorker, WorkbookOpener, WorkbookReader
 
 class UpdXmlFileProcessorService:
     """Оркестратор обработки файла для УПД."""
@@ -175,20 +175,18 @@ class UpdXmlFileProcessorService:
             logger.debug(
                 "UpdXmlFileProcessorService._find_header: вход"
             )
-        row_index, _columns = ExcelHelper.find_header_row_and_columns(
+        row_index, _columns = WorkbookReader.find_header_row_and_columns(
             sheet,
             UpdXmlFileUtils.HEADER_VARIANTS,
             max_rows=cls.MAX_HEADER_ROWS,
             max_cols=cls.MAX_HEADER_COLS,
-            min_score=cls.MIN_HEADERS,
-            require_name=True,
-            allow_single_name=True,
-            early_exit_pairs=(),
+            min_score=1,
+            required_fields=(UpdXmlFileUtils.NAME,),
             normalize_func=UpdXmlFileUtils.normalize_header,
         )
 
         if row_index is None:
-            row_index, header_cells = ExcelHelper.find_header_geometric(
+            row_index, header_cells = ExcelWorker.find_header_geometric(
                 sheet,
                 max_rows=cls.MAX_HEADER_ROWS,
                 max_cols=cls.MAX_HEADER_COLS,
