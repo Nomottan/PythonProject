@@ -15,7 +15,7 @@ from ui.base.base_planner_window import _BasePlannerListWindow
 from .planner_task_dialogs import NewTaskDialog
 from .planner_themes_dialog import PlannerThemesDialog
 from utils.log_tools.decorators import log_button_action
-from utils.filter_utils import FieldDef
+from utils.collection_tools import FieldDef
 from models.planner_task import PlannerTask, TaskPriority, TaskStatus, TaskType
 from ui.styles import ColorCalculator, WindowStyle
 

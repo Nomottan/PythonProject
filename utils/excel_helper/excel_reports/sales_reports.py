@@ -4,8 +4,10 @@ import random
 from pathlib import Path
 from typing import List, Dict, Optional
 from ..excel_helper import ExcelHelper
+from ..excel_worker import ExcelWorker
 from ..workbook_opener import WorkbookOpener
 from ..workbook_writer import WorkbookWriter
+from utils.collection_tools import CollectionUtils
 from utils.text_utils import TextUtils
 from utils.log_tools.log_composer import LogComposer
 from utils.kiz_utils import KizUtils, KizDuplicatesFinder
@@ -467,39 +469,25 @@ class SalesFileRowsReader:
             return 0
 
         kiz_col = SalesFileKizReader.KIZ_COLUMN_INDEX
-        header: list = []
-        rows_kept: list = []
-        seen: set = set()
-        removed = 0
         try:
             sheet = wb.active
             header = [cell.value for cell in sheet[1]]
-            for row in sheet.iter_rows(min_row=2, values_only=True):
-                kiz = ""
-                if len(row) > kiz_col:
-                    cell = row[kiz_col]
-                    if cell is not None:
-                        kiz = str(cell).strip()
-                if kiz:
-                    if kiz in seen:
-                        removed += 1
-                        continue
-                    seen.add(kiz)
-                rows_kept.append(row)
+            result = CollectionUtils.deduplicate(
+                sheet.iter_rows(min_row=2, values_only=True),
+                key=lambda row: ExcelWorker.to_str(ExcelWorker.get_value(row, kiz_col)),
+            )
         finally:
             try:
                 wb.close()
             except Exception:
                 pass
 
-        if removed == 0:
+        if not result.removed:
             return 0
         ok = SalesFileRowsReader._rewrite_rows(
-            file_path, header, rows_kept, logger,
+            file_path, header, result.items, logger,
         )
-        if not ok:
-            return 0
-        return removed
+        return result.removed if ok else 0
 
 class KizFilterDetailsWriter:
     """Пишет детальный лог фильтрации КИЗов при аккумуляции продаж.

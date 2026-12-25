@@ -51,7 +51,7 @@ class CompareService:
         и делегирует работу утилитам:
             - чтение Excel → utils/compare_readers.py;
             - разбор наименований → utils/parsers.py;
-            - арифметика схожести → utils/similarity_utils.py;
+            - арифметика схожести → utils/collection_tools/similarity_utils.py;
             - индексы кандидатов → utils/index_utils.py;
             - стадии → services/compare_stages.py;
             - отчёты → ReportGenerator (этот файл) + txt_utils.py.

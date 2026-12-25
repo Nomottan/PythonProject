@@ -17,7 +17,7 @@
 from typing import Optional
 
 from models.models import SupplyItem, Candidate
-from utils.similarity_utils import SimilarityUtils, CandidateIndexBuilder
+from utils.collection_tools import Matcher, SimilarityUtils
 
 
 class Stage1:
@@ -71,8 +71,14 @@ class Stage1:
         if self._logger is not None:
             self._logger.report("=== ЭТАП 1: ЖЁСТКАЯ СВЕРКА ===")
 
-        keyword_index = CandidateIndexBuilder.build_keyword_index(candidates)
-        count_index = CandidateIndexBuilder.build_count_index(candidates)
+        keyword_index = Matcher.index_many(
+            enumerate(candidates), lambda pair: pair[1].keywords,
+            transform=None, value=lambda pair: pair[0],
+        )
+        count_index = Matcher.index_many(
+            enumerate(candidates), lambda pair: pair[1].count,
+            transform=None, value=lambda pair: pair[0],
+        )
 
         found_pairs: list = []           # (item, candidate), ещё без used
         remaining: list = []

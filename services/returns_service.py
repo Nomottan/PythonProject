@@ -1,6 +1,7 @@
 from pathlib import Path
+from services.subservices.logging import Channel
 from utils.context import TaskContext
-from utils.matchers import Matcher
+from utils.collection_tools import Matcher
 from utils.excel_helper import (
     WorkbookWriter,
     SalesFileGenerator,
@@ -87,13 +88,12 @@ class ReturnsPreparationService:
             log_filename="log_подготовка.txt",
         )
 
-        logger.report(
-            f"=== Обработка возвратов начата "
-            f"{ctx.today.strftime('%d.%m.%Y %H:%M')} ==="
+        logger.fanout(
+            "Подготовка возвратов начата",
+            Channel.STATUS, Channel.REPORT, separator=True,
         )
         logger.report(f"Исходный файл: {source_file}")
         logger.report(f"Рабочая папка: {ctx.work_folder}")
-        logger.status("Подготовка возвратов начата")
 
         source_path = FileHelper.ensure_file_exists(
             logger, source_file, "исходный файл"
@@ -349,10 +349,9 @@ class KizExportService:
             log_filename="log_выгрузка_кизов.txt",
         )
 
-        logger.status("Выгрузка КИЗов начата")
-        logger.report(
-            "=== Выгрузка КИЗов для возврата "
-            "(с валидацией и очисткой) ==="
+        logger.fanout(
+            "Выгрузка КИЗов начата",
+            Channel.STATUS, Channel.REPORT, separator=True,
         )
         logger.debug(
             f"export: sellers={len(sellers or [])}, "
@@ -541,8 +540,10 @@ class KizExportService:
         )
         # ---END---
 
-        logger.status("Выгрузка завершена")
-        logger.report("---Выгрузка завершена.---\n")
+        logger.fanout(
+            "Выгрузка завершена",
+            Channel.STATUS, Channel.REPORT, separator=True,
+        )
         logger.debug(
             f"export: выход, файлов записано {len(per_seller_lines)}"
         )
@@ -619,10 +620,9 @@ class KizTransferService:
         )
 
         logger.debug("KizTransferService.prepare_transfer: старт")
-        logger.status("Подготовка передач КИЗов начата")
-        logger.report(
-            f"=== Подготовка передач КИЗов начата "
-            f"{ctx.today.strftime('%d.%m.%Y %H:%M')} ==="
+        logger.fanout(
+            "Подготовка передач КИЗов начата",
+            Channel.STATUS, Channel.REPORT, separator=True,
         )
 
         source_file = ctx.reports_dir / FilenameUtils.format_with_extension(
@@ -740,12 +740,16 @@ class KizTransferService:
             )
 
         # ---- XML-филлеры по готовым файлам продаж ----
-        logger.status("Формирование XML по файлам продаж")
-        logger.report("=== XML ПО ФАЙЛАМ ПРОДАЖ ===")
+        logger.fanout(
+            "Формирование XML по файлам продаж",
+            Channel.STATUS, Channel.REPORT, separator=True,
+        )
         SalesXmlGenerator.regenerate(
             ctx.sales_dir, sellers, signers, logger,
         )
 
-        logger.report("Подготовка передач завершена.\n")
-        logger.status("Подготовка передач завершена")
+        logger.fanout(
+            "Подготовка передач завершена",
+            Channel.REPORT, Channel.STATUS, separator=True,
+        )
         logger.debug("KizTransferService.prepare_transfer: выход")

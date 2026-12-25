@@ -22,7 +22,7 @@
 
 import traceback
 from pathlib import Path
-from utils.matchers import Matcher
+from utils.collection_tools import Matcher
 from utils.context import TaskContext
 from utils.documents.sales_xml_regenerator import SalesXmlGenerator
 from utils.file_helper import FileHelper, FilenameUtils
@@ -589,18 +589,16 @@ class SalesAccumulatorService:
             sales_folder, "*.xlsx",
         )
 
+        name_transform = (TextUtils.sanitize_filename, Matcher.normalize)
+        seller_index = Matcher.index(sellers, "name", transform=name_transform)
+        sellers_by_name = Matcher.index(sellers, "name", transform=None)
+        ordered_names = sorted(sellers_by_name)
         for file_path in sales_files:
             parsed_from, parsed_to, _inn = FileNameParser.parse_sales(
                 file_path.name,
             )
-            from_seller = Matcher.first(
-                sellers, "name", parsed_from,
-                transform=TextUtils.sanitize_filename,
-            )
-            to_seller = Matcher.first(
-                sellers, "name", parsed_to,
-                transform=TextUtils.sanitize_filename,
-            )
+            from_seller = seller_index.get(Matcher.apply_transform(parsed_from, name_transform))
+            to_seller = seller_index.get(Matcher.apply_transform(parsed_to, name_transform))
             if (from_seller is None or to_seller is None
                     or from_seller is to_seller):
                 logger.warning(
@@ -691,10 +689,9 @@ class SalesAccumulatorService:
                         )
 
             # Шаг 3. Остальные — удалить + переоформить.
-            other_names = sorted(
-                s.name for s in sellers if s.name not in (from_name, to_name)
-            )
-            for X in other_names:
+            for X in ordered_names:
+                if X in (from_name, to_name):
+                    continue
                 if not remaining:
                     break
                 itog_x = self._load_itog_set(
@@ -708,9 +705,7 @@ class SalesAccumulatorService:
                 to_remove.setdefault(file_path, set()).update(
                     matched_x
                 )
-                to_seller_obj = next(
-                    (s for s in sellers if s.name == X), None,
-                )
+                to_seller_obj = sellers_by_name[X]
                 for k in matched_x:
                     to_reregister.append({
                         "from_seller": from_name,

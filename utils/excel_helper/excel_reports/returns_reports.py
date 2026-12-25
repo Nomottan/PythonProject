@@ -18,6 +18,7 @@ from pathlib import Path
 from ..workbook_opener import WorkbookOpener
 from ..excel_worker import ExcelWorker
 from .bestmark_report import BestMarkReport
+from utils.collection_tools import CollectionUtils, Matcher
 from utils.kiz_utils import KizUtils
 from ..excel_row import ReturnsRow
 from utils.text_utils import TextUtils
@@ -431,9 +432,8 @@ class ReturnsTransferReader:
             rows, total_rows=0, пустой unique_brands.
 
         Роль:
-            Один файл — один вызов. Маппинги строятся через
-            TextUtils.build_key_mapping с logger=logger, чтобы
-            дубликаты ключей шли в warnings.txt.
+            Индекс компаний определяет владельца. Индекс ключей и названий
+            брендов используется для поиска получателей и проверки владельца.
         """
         wb = WorkbookOpener.open(
             file_path, logger=logger, description="файл возвратов",
@@ -445,38 +445,10 @@ class ReturnsTransferReader:
                 total_rows=0, unique_brands=set(),
             )
 
-
-        #сортировка по приоритету
-        sellers_sorted = sorted(
-            enumerate(sellers),
-            key=lambda pair: (-pair[1].priority, pair[0]),
+        company_to_seller = Matcher.index(sellers, "company", logger=logger)
+        brand_key_to_sellers = Matcher.index_many(
+            sellers, lambda seller: seller.get_brand_keys(),
         )
-        sellers_order = [s for _, s in sellers_sorted]
-        logger.debug(
-            f"ReturnsTransferReader: sellers_order — "
-            f"{[s.name for s in sellers_order]}"
-        )
-
-        # Маппинги: нормализованная компания → Seller,
-        # нормализованный ключ бренда → Seller.,
-        company_to_seller = TextUtils.build_key_mapping(
-            sellers,
-            key_extractor=lambda s: s.company,
-            logger=logger,
-        )
-
-        # brand_key_to_sellers — все кандидаты на ключ:
-        # {норм_ключ: [(Seller, idx), ...]}, idx — позиция в
-        # оригинальном списке sellers.
-        brand_key_to_sellers: dict = {}
-        for idx, seller in enumerate(sellers):
-            for key in seller.get_brand_keys():
-                normalized = TextUtils.normalize(key)
-                if not normalized:
-                    continue
-                brand_key_to_sellers.setdefault(normalized, []).append(
-                    (seller, idx)
-                )
 
         # Разрешение единственных владельцев + сбор конфликтов.
         # Конфликт = 2+ продавца на один нормализованный ключ
@@ -484,22 +456,20 @@ class ReturnsTransferReader:
         key_to_seller: dict = {}
         conflicts: dict = {}
         for key, contenders in brand_key_to_sellers.items():
-            unique: dict = {}
-            for seller, idx in contenders:
-                if seller.name not in unique:
-                    unique[seller.name] = (seller, idx)
-            sellers_list = list(unique.values())
-            max_priority = max(s.priority for s, _ in sellers_list)
-            top = [
-                (s, i) for s, i in sellers_list
-                if s.priority == max_priority
-            ]
+            if len(contenders) == 1:
+                key_to_seller[key] = contenders[0]
+                continue
+            sellers_list = CollectionUtils.deduplicate(
+                contenders, key=lambda seller: seller.name,
+            ).items
+            max_priority = max(s.priority for s in sellers_list)
+            top = [s for s in sellers_list if s.priority == max_priority]
             if len(top) == 1:
-                winner = top[0][0]
+                winner = top[0]
                 key_to_seller[key] = winner
                 if len(sellers_list) > 1:
                     losers = [
-                        s for s, _ in sellers_list
+                        s for s in sellers_list
                         if s is not winner
                     ]
                     losers_str = ", ".join(
@@ -512,15 +482,13 @@ class ReturnsTransferReader:
                         f"{losers_str}"
                     )
             else:
-                top_sorted = sorted(top, key=lambda x: x[1])
                 conflicts[key] = {
                     "raw_brand": "",
-                    "candidates": [s for s, _ in top_sorted],
+                    "candidates": top,
                 }
 
         if conflicts:
             logger.report(f"Конфликтных брендов: {len(conflicts)}")
-
 
         rows_out: list = []
         pending_rows: list = []
@@ -551,57 +519,15 @@ class ReturnsTransferReader:
                 if not parsed.owner_company or not parsed.brand:
                     continue
 
-                brand_key = TextUtils.normalize(parsed.brand)
-                if brand_key in conflicts:
-                    if not conflicts[brand_key]["raw_brand"]:
-                        conflicts[brand_key]["raw_brand"] = parsed.brand
-                    norm_owner = TextUtils.normalize(
-                        parsed.owner_company
-                    )
-                    owner_seller = company_to_seller.get(norm_owner)
-                    if owner_seller is None:
-                        logger.report(
-                            f"Строка {row_idx}: владелец "
-                            f"'{parsed.owner_company}' не найден – "
-                            f"пропущена"
-                        )
-                        continue
-                    has_brand = any(
-                        TextUtils.normalize(k) == brand_key
-                        for brand_obj in owner_seller.brands
-                        for k in brand_obj.keys
-                    )
-                    if has_brand:
-                        logger.report(
-                            f"Строка {row_idx}: бренд "
-                            f"'{parsed.brand}' уже есть у "
-                            f"{owner_seller.name} – пропущена"
-                        )
-                        continue
-                    pending_rows.append(ReturnsTransferRow(
-                        from_seller_name=owner_seller.name,
-                        to_seller_name="",
-                        to_seller_inn="",
-                        from_seller_tax=owner_seller.tax,
-                        product_name=parsed.product_name,
-                        raw_kiz=parsed.kiz,
-                        brand=parsed.brand,
-                        owner_company_str=parsed.owner_company,
-                        brand_key=brand_key,
-                    ))
-                    continue
-
-
-                seller_brand = key_to_seller.get(brand_key)
-                if seller_brand is None:
+                brand_key = Matcher.normalize(parsed.brand)
+                if brand_key not in brand_key_to_sellers:
                     logger.report(
                         f"Строка {row_idx}: ключ бренда "
                         f"'{parsed.brand}' не найден – пропущена"
                     )
                     continue
 
-                norm_owner = TextUtils.normalize(parsed.owner_company)
-                owner_seller = company_to_seller.get(norm_owner)
+                owner_seller = company_to_seller.get(Matcher.normalize(parsed.owner_company))
                 if owner_seller is None:
                     logger.report(
                         f"Строка {row_idx}: владелец "
@@ -609,25 +535,23 @@ class ReturnsTransferReader:
                     )
                     continue
 
-                if owner_seller == seller_brand:
+                seller_brand = key_to_seller.get(brand_key)
+                if owner_seller is seller_brand:
                     continue
-
-                has_brand = any(
-                    TextUtils.normalize(key) == brand_key
-                    for brand_obj in owner_seller.brands
-                    for key in brand_obj.keys
-                )
-                if has_brand:
+                if owner_seller in brand_key_to_sellers[brand_key]:
                     logger.report(
                         f"Строка {row_idx}: бренд '{parsed.brand}' "
                         f"уже есть у {owner_seller.name} – пропущена"
                     )
                     continue
 
-                rows_out.append(ReturnsTransferRow(
+                if seller_brand is None and not conflicts[brand_key]["raw_brand"]:
+                    conflicts[brand_key]["raw_brand"] = parsed.brand
+                target = rows_out if seller_brand is not None else pending_rows
+                target.append(ReturnsTransferRow(
                     from_seller_name=owner_seller.name,
-                    to_seller_name=seller_brand.name,
-                    to_seller_inn=seller_brand.inn,
+                    to_seller_name=seller_brand.name if seller_brand is not None else "",
+                    to_seller_inn=seller_brand.inn if seller_brand is not None else "",
                     product_name=parsed.product_name,
                     from_seller_tax=owner_seller.tax,
                     raw_kiz=parsed.kiz,

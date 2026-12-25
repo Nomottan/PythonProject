@@ -27,7 +27,6 @@ from utils.excel_helper import (
     WarehouseReportReader,
     WarehouseReportWriter,
     FileTypeDetector,
-    ReturnsTxtWriter,
     SalesFileGenerator,
     SalesDuplicatesResolver,
     PreFinalRow,
@@ -35,7 +34,7 @@ from utils.excel_helper import (
     BestMarkSalesReader,
     FbsFinalWriter,
 )
-from utils.matchers import Matcher
+from utils.collection_tools import Matcher
 from utils.txt_helper import TextFileWriter
 from utils.text_utils import TextUtils
 from utils.file_helper import FileHelper, FilenameUtils
@@ -152,7 +151,7 @@ class PreparationService:
         (garbage, unknown, error). Иначе — просто параметры.
         """
         found = Matcher.many(
-            sellers, "keys", src_path.stem.lower()
+            sellers, "keys", src_path.stem
         )
         if len(found) == 1:
             seller = found[0]
@@ -215,8 +214,10 @@ class PreparationService:
                     wb.close()
                 except Exception:
                     pass
-        ReturnsTxtWriter.append_cells(
-            cells, returns_txt_path, logger,
+        TextFileWriter.append(
+            returns_txt_path,
+            KizUtils.iter_storage_kizs(cells, split_glued=True),
+            logger=logger, raise_on_error=True,
         )
 
     # ============================================================
@@ -570,7 +571,7 @@ class PreparationService:
                 continue
             src_path = Path(src)
             found = Matcher.many(
-                sellers, "keys", src_path.stem.lower()
+                sellers, "keys", src_path.stem
             )
             if len(found) != 1:
                 nk = TextUtils.normalize(src_path.stem)
@@ -1808,7 +1809,7 @@ class FinalProcessingService:
         logger.info(info_text)
 
 
-        allowed_companies = Matcher.keys(sellers, "company")
+        companies = Matcher.index(sellers, "company")
         sales_gen = SalesFileGenerator(ctx.sales_dir, logger=logger, skip_existing=True)
 
         # ============================================================
@@ -1864,7 +1865,7 @@ class FinalProcessingService:
                 original_sheet_title = sheet.title
                 try:
                     headers, filtered_rows, filter_stats, file_data = BestMarkSalesReader.read(
-                        sheet, allowed_companies, seller=seller.name,
+                        sheet, companies.keys(), seller=seller.name,
                     )
                 except (KeyError, ValueError) as error:
                     reports_complete = False
@@ -1955,9 +1956,7 @@ class FinalProcessingService:
                     )
                     continue
 
-                owner_seller = Matcher.first(sellers, "company",
-                                             parsed.owner_company
-                                             )
+                owner_seller = companies.get(Matcher.normalize(parsed.owner_company))
                 if owner_seller is None:
                     stats.inc("unknown_owner_count")
                     logger.report(

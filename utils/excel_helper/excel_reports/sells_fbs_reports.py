@@ -289,7 +289,7 @@ class WarehouseReportWriter:
                 — ("unknown", None) → сохраняем как
                   «Неопознанный отчёт {sheet}_{date}.xlsx»;
                 — ("returns", None) → дописываем КИЗы в общий
-                  returns.txt через ReturnsTxtWriter.
+                  возвраты.txt через TextFileWriter.append().
             Пустые листы (нет непустых ячеек) пропускаются без
             счётчика — как в прежнем split (skipped_empty).
         """
@@ -363,9 +363,14 @@ class WarehouseReportWriter:
                             stats["files"].append(unknown_name)
                         continue
                     case ("returns", _):
-                        ReturnsTxtWriter.append_cells(
-                            cells, returns_txt_path, logger,
+                        PathManager.ensure_dir(returns_txt_path.parent)
+                        written = TextFileWriter.append(
+                            returns_txt_path,
+                            KizUtils.iter_storage_kizs(cells, split_glued=True),
+                            logger=logger, raise_on_error=True,
                         )
+                        if not written:
+                            continue
                         stats["written_returns"] += 1
                         if returns_txt_path.name not in stats["files"]:
                             stats["files"].append(returns_txt_path.name)
@@ -402,59 +407,6 @@ class WarehouseReportWriter:
                 pass
 
         return stats
-
-class ReturnsTxtWriter:
-    """Единая точка append в общий returns.txt.
-
-    Роль:
-        Не знает, откуда пришли cells — WB-файл, Ozon-файл или
-        лист склада. Извлекает из ячеек КИЗы через
-        KizUtils.clean_kiz_for_storage, пишет их в файл построчно,
-        файл открыт в режиме append. Фильтрация мусора —
-        ответственность clean_kiz_for_storage.
-    """
-
-    @staticmethod
-    def append_cells(cells, path, logger) -> int:
-        """Дописывает КИЗы из cells в файл path.
-
-        Вход:
-            cells — итерируемое ячеек (любые значения, будут
-                    приведены к str).
-            path — Path к файлу возвратов. Родительская папка
-                    будет создана через PathManager.ensure_dir.
-            logger — LoggerV2 или None. Передаётся в
-                    clean_kiz_for_storage = None: фильтрация
-                    молчаливая, без спама в лог.
-
-        Выход:
-            int — сколько строк фактически записано в файл
-            (после дедупликации внутри clean_kiz_for_storage
-            и отбрасывания непустых).
-
-        Роль:
-            Единая точка записи возвратов. WB/Ozon/склад могут
-            писать сюда одновременно за один прогон — файл
-            открывается в режиме append и создаётся, если его
-            нет.
-        """
-        path_obj = Path(path)
-        PathManager.ensure_dir(path_obj.parent)
-
-        written = 0
-        with open(path_obj, "a", encoding="utf-8") as f:
-            for cell in cells:
-                raw = str(cell).strip()
-                if not raw:
-                    continue
-                storage_list = KizUtils.clean_kiz_for_storage(
-                    raw, logger=None,
-                )
-                for k in storage_list:
-                    f.write(k + "\n")
-                    written += 1
-
-        return written
 
 
 class WBReportReader(BaseMpReportReader):

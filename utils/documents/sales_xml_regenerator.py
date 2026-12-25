@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from utils.parsers import FileNameParser
-from utils.matchers import Matcher
+from utils.collection_tools import Matcher
 from utils.excel_helper import (
     WorkbookOpener,
     SalesFileKizReader,
@@ -369,6 +369,8 @@ class SalesXmlGenerator:
                 )
             return result
 
+        name_transform = (TextUtils.sanitize_filename, Matcher.normalize)
+        seller_index = Matcher.index(sellers, "name", transform=name_transform)
         for file_path in sorted(base.glob("*.xlsx")):
             result["files_total"] += 1
 
@@ -376,15 +378,8 @@ class SalesXmlGenerator:
                 parsed_from, parsed_to, _inn = (
                     FileNameParser.parse_sales(file_path.name)
                 )
-                seller = Matcher.first(
-                    sellers, "name", parsed_from,
-                    transform=TextUtils.sanitize_filename,
-                )
-                buyer = Matcher.first(
-                    sellers, "name", parsed_to,
-                    transform=TextUtils.sanitize_filename,
-                )
-
+                seller = seller_index.get(Matcher.apply_transform(parsed_from, name_transform))
+                buyer = seller_index.get(Matcher.apply_transform(parsed_to, name_transform))
                 if seller is None or buyer is None or seller is buyer:
                     result["files_skipped"] += 1
                     if logger is not None:

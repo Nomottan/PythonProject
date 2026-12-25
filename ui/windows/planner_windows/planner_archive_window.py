@@ -15,7 +15,7 @@ from models.planner_task import PlannerTask, TaskStatus, TaskPriority
 from .planner_task_dialogs import (
     DeadlineEditDialog, PlannerRecurrenceEditDialog,
 )
-from utils.filter_utils import FieldDef
+from utils.collection_tools import FieldDef
 from ui.styles import ColorCalculator, WindowStyle
 
 

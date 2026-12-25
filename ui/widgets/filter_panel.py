@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout
 from ui.factories.droplist_factory import DroplistFactory
 from ui.factories.filter_factory import FilterFactory
 from ui.styles import ColorCalculator
-from utils.filter_utils import FieldDef, FilterCore
+from utils.collection_tools import FieldDef, FilterCore
 
 
 class FilterPanel(QWidget):

@@ -17,6 +17,7 @@
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from utils.collection_tools import CollectionUtils
 from utils.text_utils import TextUtils
 
 
@@ -111,11 +112,7 @@ class ResolverRouter:
             Утилита для сборки items перед созданием диалога.
             Нормализация — через TextUtils.normalize.
         """
-        result: dict = {}
-        for raw in raws:
-            norm = TextUtils.normalize(raw)
-            result.setdefault(norm, []).append(raw)
-        return result
+        return CollectionUtils.group_by(raws, key=TextUtils.normalize, skip_empty=False)
 
     @staticmethod
     def build_brand_actions(service, pick_brand_cb, edit_brand_cb) -> list:

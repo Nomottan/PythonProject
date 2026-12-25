@@ -27,7 +27,7 @@ from ui.windows.message_dialog import NotificationDialog, MessageDialog
 from ui.base.base_edit_dialog import BaseEditDialog
 from ui.base.base_checklist_dialog import ChecklistDialog
 from models.models import Seller, Brand
-from utils.filter_utils import FieldDef
+from utils.collection_tools import FieldDef
 
 class BrandsWindow(QMainWindow):
     """Окно с сеткой брендов.

@@ -13,8 +13,10 @@
 """
 
 import shutil
+from contextlib import contextmanager
 from itertools import zip_longest
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 class FileHelper:
@@ -28,6 +30,30 @@ class FileHelper:
             find_files_by_pattern(folder, pattern)
             find_sales_files(folder)
     """
+
+    @staticmethod
+    @contextmanager
+    def atomic_write(path):
+        """Предоставляет временный путь рядом с целевым файлом.
+
+        После успешного закрытия писателя заменяет файл. При исключении
+        удаляет временную копию и передаёт исходную ошибку вызывающему коду.
+        """
+        path = Path(path)
+        with NamedTemporaryFile(
+            dir=path.parent, prefix=f".{path.stem}_", suffix=path.suffix, delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+
+        try:
+            yield temporary_path
+            temporary_path.replace(path)
+        except BaseException:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def verify_copy(source: Path, target: Path) -> None:

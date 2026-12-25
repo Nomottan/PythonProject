@@ -308,6 +308,55 @@ class KizUtils:
             if storage_kiz is not None:
                 yield storage_kiz, full_kiz
 
+    @classmethod
+    def iter_storage_kizs(
+            cls,
+            items,
+            logger=None,
+            *,
+            split_glued=False,
+            on_count=None,
+    ) -> Iterator[str]:
+        """Последовательно выдаёт короткие КИЗы из значений коллекции.
+
+        Вход:
+            items — исходные строки или значения ячеек.
+            split_glued — разделять склеенные КИЗы.
+            logger, on_count — диагностика и учёт очистки в clean_kiz_pairs().
+
+        Выход:
+            Итератор корректных КИЗов в порядке появления, включая повторы.
+        """
+        for raw in items:
+            if raw is None:
+                continue
+            for short, _ in cls.clean_kiz_pairs(
+                raw, logger=logger, split_glued=split_glued, on_count=on_count,
+            ):
+                yield short
+
+    @classmethod
+    def first_storage_kiz(
+            cls,
+            raw,
+            *,
+            logger=None,
+            split_glued: bool = False,
+            on_count=None,
+    ) -> str | None:
+        """Возвращает первый корректный короткий КИЗ либо None.
+
+        Вход:
+            raw — значение ячейки или строка.
+            split_glued — разделять склеенные КИЗы перед выбором первого.
+            logger, on_count — диагностика и учёт очистки в clean_kiz_pairs().
+        """
+        for short, _ in cls.clean_kiz_pairs(
+            raw, logger=logger, split_glued=split_glued, on_count=on_count,
+        ):
+            return short
+        return None
+
     @staticmethod
     def clean_kiz_for_storage(
             raw: str,

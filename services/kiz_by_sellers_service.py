@@ -2,7 +2,7 @@
 Сервис распределения BestMark-файла по продавцам-владельцам.
 
 Тонкий оркестратор: читает строки BestMark-файла, для каждой
-строки определяет владельца через Matcher.first,
+строки определяет владельца по индексу компаний,
 пишет файл продаж через SalesFileGenerator, копирует исходник
 в Отчёты/, ведёт log_распределение_кизов.txt и
 log_kiz_processing.txt.
@@ -15,7 +15,7 @@ log_kiz_processing.txt.
 
 from pathlib import Path
 
-from utils.matchers import Matcher
+from utils.collection_tools import Matcher
 from utils.context import TaskContext
 from utils.file_helper import FileHelper
 from utils.excel_helper import (
@@ -197,6 +197,7 @@ class KizBySellersService:
                     f"Ошибка при чтении заголовков: {error}", can_influence=False,
                 )
                 return {"status": "error", "error": "invalid_headers"}
+            companies = Matcher.index(self._sellers, "company")
             for row_idx, row in report.iter_rows(fields, with_index=True):
                 rows_read += 1
                 if row_idx % 100 == 0:
@@ -232,9 +233,7 @@ class KizBySellersService:
                     )
                     continue
 
-                owner_seller = Matcher.first(self._sellers, "company",
-                    prefinal.owner_company,
-                )
+                owner_seller = companies.get(Matcher.normalize(prefinal.owner_company))
                 if owner_seller is None:
                     logger.warning(
                         f"\nСтрока {row_idx}: владелец "
